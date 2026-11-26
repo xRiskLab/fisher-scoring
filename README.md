@@ -90,6 +90,45 @@ The `LogisticRegression` class is a custom implementation of logistic regression
 - `summary()`: Get a summary of model parameters, standard errors, p-values, and confidence intervals.
 - `display_summary()`: Display a summary of model parameters, standard errors, p-values, and confidence intervals.
 
+### Firth Logistic Regression
+
+`FirthLogisticRegression` fits bias-reduced binary logistic regression, including
+data with complete or quasi-complete separation, using adjusted-score Fisher scoring.
+It shares the parameters and prediction/summary methods of `LogisticRegression`.
+
+```python
+from fisher_scoring import FirthLogisticRegression
+
+model = FirthLogisticRegression(information="empirical", max_iter=1000)
+model.fit(X_train, y_train)
+model.predict_proba(X_test)
+model.predict_ci(X_test)
+model.display_summary()
+```
+
+The objective is $\ell(\beta) + \frac12\log|X^\top W X|$, with
+$W_{ii}=p_i(1-p_i)$. The adjusted score is
+$X^\top[y-p+h(1/2-p)]$, where $h$ is the weighted hat-matrix diagonal.
+`information="expected"` (default) uses $X^\top W X$ for scoring;
+`"empirical"` uses $X^\top\operatorname{diag}((y-p)^2)X$ for scoring only,
+falling back to expected information when that matrix is ill-conditioned or
+the empirical line search stalls.
+Both modes retain the standard Firth objective and adjustment. Step halving
+guards the penalized likelihood.
+
+Standard errors, p-values, and confidence intervals use inverse **expected**
+information at the final coefficients in either mode. These are approximate
+Wald statistics, not penalized profile-likelihood intervals or robust sandwich
+statistics. Inputs must have 0/1 targets and a full-column-rank design, including
+the intercept if `use_bias=True`; a single observed outcome is supported.
+
+Additional fitted attributes include `coef_`, `intercept_`, `covariance_`,
+`n_iter_`, and `converged_`. Failure to converge emits `ConvergenceWarning`
+without changing `max_iter`. `loss_history` records ordinary log likelihoods;
+`penalized_loss_history_` records the initial and accepted penalized objectives.
+`information_matrix` records the matrices used for accepted scoring updates,
+while `expected_information_` contains the final matrix used for inference.
+
 ### Robust Logistic Regression
 
 The `RobustLogisticRegression` class implements robust logistic regression using the Fisher scoring algorithm with epsilon-contamination for outlier resistance. This method down-weights observations that are unlikely under the main model, providing robustness against data contamination and outliers.

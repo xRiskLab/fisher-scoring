@@ -3,6 +3,7 @@ from typing import Any
 
 from .fisher_scoring_bradley_terry import BradleyTerry, pairs_from_counts
 from .fisher_scoring_divergence import DivergenceClassifier
+from .fisher_scoring_firth import FirthLogisticRegression
 from .fisher_scoring_focal import FocalLossRegression
 from .fisher_scoring_logistic import LogisticRegression
 from .fisher_scoring_multinomial import MultinomialLogisticRegression
@@ -42,6 +43,7 @@ class FisherScoringFocalRegression(FocalLossRegression):
 __all__ = [
     "BradleyTerry",
     "DivergenceClassifier",
+    "FirthLogisticRegression",
     "FocalLossRegression",
     "LogisticRegression",
     "MultinomialLogisticRegression",
