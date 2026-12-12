@@ -42,6 +42,7 @@ The packages provides implementations of logistic regression (MLE for binary, mu
 4. Imbalanced classification problems: **Focal Loss Logistic Regression**.
 5. Count modeling problems: **Poisson Regression** and **Negative Binomial Regression**.
 6. Paired comparison problems: **Bradley-Terry Model**.
+7. Ordered categories, such as rating grades: **Ordinal Logistic Regression**.
 
 ### Fisher Scoring Algorithm
 
@@ -180,6 +181,40 @@ The `MultinomialLogisticRegression` class implements the Fisher Scoring algorith
 - `display_summary(class_idx)`: Display a summary of model parameters, standard errors, p-values, and confidence intervals for a specific class.
 
 **Attributes:** `classes_` (labels can be any values; `predict` returns them), `coef_` of shape (n_classes, n_features), `intercept_` of shape (n_classes,), `covariance_` (the $pK \times pK$ covariance, parameters stacked class by class), and `n_iter_`.
+
+### Ordinal Logistic Regression
+
+`OrdinalLogisticRegression` fits the proportional-odds model for categories with an order, such as rating grades or days past due. Each feature has one coefficient, and increasing cutoffs take the place of the intercept:
+
+$$P(y \le k \mid x) = \frac{1}{1 + \exp(-(c_k - x^\top \beta))}$$
+
+A positive coefficient moves observations towards higher categories. This is the parameterization of Stata's `ologit`.
+
+```python
+import pandas as pd
+from fisher_scoring import OrdinalLogisticRegression
+
+# Numbers are ordered by value; text labels need an explicit order.
+grade = pd.Categorical(y_train, categories=["low", "medium", "high"], ordered=True)
+
+model = OrdinalLogisticRegression()
+model.fit(X_train, grade)
+model.predict_proba(X_test)  # one column per category, in the order of classes_
+model.display_summary()
+
+# Is each coefficient the same at every cutoff?
+test = model.parallel_slopes_test()
+test.table   # chi2, df and p-value for all features together and for each
+test.slopes  # the slope of each feature at each cutoff
+```
+
+**Parameters:** `epsilon`, `max_iter`, `information` ('expected' or 'empirical'), `significance` and `verbose`, as in the other models. Do not add an intercept column to `X`.
+
+**Attributes:** `classes_`, `coef_` of shape (1, n_features), `cutoffs_`, `covariance_`, `log_likelihood_`, `null_log_likelihood_`, `n_iter_` and `converged_`. `beta`, `standard_errors` and the other statistics list the coefficients first and then the cutoffs.
+
+**Standard errors:** they use the information matrix chosen with `information`. `"empirical"` corresponds to `ologit, vce(opg)`. By default `ologit` uses the observed information, which for this model is not equal to the expected information, so its standard errors differ slightly from `"expected"`.
+
+**Parallel slopes:** the model assumes that a feature has the same effect at every cutoff. `parallel_slopes_test()` compares separate logistic regressions at each cutoff with a Wald test, as Stata's `suest` and `test` do. In large samples small differences become significant, so look at `slopes` as well as the p-value. If the slopes clearly differ, use `MultinomialLogisticRegression`.
 
 ### Focal Loss Regression
 

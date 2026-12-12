@@ -2,6 +2,7 @@
 
 - **Unreleased**
   - **New**: Added `FirthLogisticRegression`: bias-reduced logistic regression with the Jeffreys penalty, which stays finite under complete or quasi-complete separation. Estimates, standard errors and the penalized log-likelihood match Stata (`tests/data/stata_firth.do`).
+  - **New**: Added `OrdinalLogisticRegression`: proportional-odds regression for ordered categories, with expected or empirical information and `parallel_slopes_test()` to check the proportional-odds assumption. Estimates, standard errors and the test match Stata's `ologit` and `suest` (`tests/data/stata_ologit.do`).
   - **Changed**: NumPy 2 is now required (`numpy>=2.0.0,<3.0.0`), and with it scikit-learn 1.4.2 or later.
   - **Fixed**: `NegativeBinomialRegression` did not fit a negative binomial model. The score lacked the weight 1 / (1 + alpha * mu), so a converged fit returned the Poisson coefficients, and the information used for the steps lacked a factor mu, so many fits diverged. Coefficients change; `loss_history` is now the negative binomial log-likelihood.
   - **Fixed**: `PoissonRegression` and `NegativeBinomialRegression` start from the usual GLM starting values and halve steps that lower the log-likelihood. Fits to large counts (means of about 200 and more) previously stopped at `max_iter` far from the solution.
