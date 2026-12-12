@@ -55,4 +55,4 @@ __all__ = [
     "pairs_from_counts",
 ]
 
-__version__ = "2.0.7"
+__version__ = "2.1.0"
