@@ -1,6 +1,8 @@
 # Changelog
 
 - **Unreleased**
+  - **New**: Added `FirthLogisticRegression`: bias-reduced logistic regression with the Jeffreys penalty, which stays finite under complete or quasi-complete separation. Estimates, standard errors and the penalized log-likelihood match Stata (`tests/data/stata_firth.do`).
+  - **Changed**: NumPy 2 is now required (`numpy>=2.0.0,<3.0.0`).
   - **Fixed**: `NegativeBinomialRegression` did not fit a negative binomial model. The score lacked the weight 1 / (1 + alpha * mu), so a converged fit returned the Poisson coefficients, and the information used for the steps lacked a factor mu, so many fits diverged. Coefficients change; `loss_history` is now the negative binomial log-likelihood.
   - **Fixed**: `PoissonRegression` and `NegativeBinomialRegression` start from the usual GLM starting values and halve steps that lower the log-likelihood. Fits to large counts (means of about 200 and more) previously stopped at `max_iter` far from the solution.
   - **Fixed**: `FocalLossRegression` now maximizes the focal objective. It weighted negatives by (1 - p)^gamma instead of p^gamma and ignored the derivative of the weight, so the coefficients hardly depended on `gamma`. Standard errors are now sandwich standard errors. Coefficients, probabilities and standard errors change for `gamma > 0`; with `gamma = 0` the coefficients are unchanged.
