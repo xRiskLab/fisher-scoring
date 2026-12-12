@@ -86,6 +86,7 @@ class LogisticRegression(ClassifierMixin, BaseEstimator):
         self.p_values: Optional[np.ndarray] = None
         self.lower_bound: Optional[np.ndarray] = None
         self.upper_bound: Optional[np.ndarray] = None
+        self.n_iter_: int = 0
         self.is_fitted_: bool = False
         self.verbose = verbose
         self.feature_names: Optional[List[str]] = None
@@ -149,11 +150,15 @@ class LogisticRegression(ClassifierMixin, BaseEstimator):
         y: VectorLike,
     ) -> LogisticRegression:
         """Fit the logistic regression model using Fisher scoring."""
-        if isinstance(X, pd.DataFrame):
-            self.feature_names = X.columns.tolist()
+        self.feature_names = X.columns.tolist() if isinstance(X, pd.DataFrame) else None
 
         X = np.array(X)
         y = np.array(y).reshape(-1)
+
+        # Reset fitted state so that refitting does not accumulate history
+        self.information_matrix = {"iteration": [], "information": []}
+        self.loss_history = []
+        self.beta_history = []
 
         self.classes_ = np.unique(y)
 
@@ -218,6 +223,8 @@ class LogisticRegression(ClassifierMixin, BaseEstimator):
                     print("Starting Fisher Scoring Iterations...")
                 print(f"Iteration: {iteration + 1}, Log Loss: {log_loss:.4f}")
 
+            self.n_iter_ = iteration + 1
+
             # Update beta using the Fisher scoring algorithm
             beta_new = self.beta + self.invert_matrix(information_matrix) @ score
 
@@ -226,14 +233,12 @@ class LogisticRegression(ClassifierMixin, BaseEstimator):
                 if self.verbose:
                     print(f"Convergence reached after {iteration + 1} iterations.")
                 self.beta = beta_new
-                self.max_iter = iteration + 1
                 break
 
             self.beta = beta_new
             self.beta_history.append(self.beta.copy())
             if iteration == self.max_iter - 1:
                 print("Maximum iterations reached without convergence.")
-                self.max_iter = iteration + 1
 
         self.compute_statistics()
         self.is_fitted_ = True

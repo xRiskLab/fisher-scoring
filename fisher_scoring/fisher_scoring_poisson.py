@@ -13,7 +13,7 @@ The implementation details are from J. Hilbe. Modeling Count Data. Cambridge Uni
 """
 
 from __future__ import annotations
-from typing import Dict, List, Optional, Union
+from typing import Callable, Dict, List, Optional, Union
 
 import numpy as np
 from rich.console import Console
@@ -22,6 +22,47 @@ from rich.table import Table
 from scipy.stats import norm
 
 from ._typing import MatrixLike, VectorLike
+
+
+def _starting_weights(
+    X: np.ndarray, y: np.ndarray, offset: np.ndarray, alpha: float = 0.0
+) -> np.ndarray:
+    """
+    Starting coefficients: the usual GLM start, a weighted least-squares fit of
+    log(mu) - offset with mu halfway between each count and the mean count.
+
+    From zero, a fit to large counts first overshoots and then comes back by about
+    one unit of the linear predictor per iteration.
+    """
+    mu = np.maximum((y + y.mean()) / 2, 0.1)
+    root_weight = np.sqrt(mu / (1 + alpha * mu))
+    target = np.log(mu) - offset
+    return np.asarray(
+        np.linalg.lstsq(
+            X * root_weight[:, np.newaxis], target * root_weight, rcond=None
+        )[0]
+    )
+
+
+def _damped_update(
+    log_likelihood: Callable[[np.ndarray], float],
+    weights: np.ndarray,
+    step: np.ndarray,
+    max_halvings: int = 40,
+) -> np.ndarray:
+    """
+    Take the Fisher scoring step, halving it while it lowers the log-likelihood.
+
+    A full step can overshoot, and exp(eta) then overflows or the iterations
+    oscillate. The tolerance keeps rounding error from rejecting the last steps.
+    """
+    current = log_likelihood(weights)
+    target = current - 1e-10 * (1 + abs(current))
+    for _ in range(max_halvings):
+        if log_likelihood(weights + step) >= target:
+            break
+        step = step / 2
+    return np.asarray(weights + step)
 
 
 class PoissonRegression:
@@ -55,6 +96,8 @@ class PoissonRegression:
             "information": [],
         }
         self.loss_history: List[float] = []
+        self.offset_: Optional[np.ndarray] = None  # offset used in fit
+        self.n_iter_: int = 0
 
     @staticmethod
     def invert_matrix(matrix: np.ndarray, cond_threshold: float = 1e12) -> np.ndarray:
@@ -93,8 +136,7 @@ class PoissonRegression:
         Fit the Poisson regression model using Fisher scoring.
         """
         # Extract feature names if x is a pandas DataFrame
-        if hasattr(x, "columns"):
-            self.feature_names = x.columns.tolist()
+        self.feature_names = x.columns.tolist() if hasattr(x, "columns") else None
 
         # Convert to numpy arrays
         x = np.asarray(x, dtype=np.float64)
@@ -102,16 +144,25 @@ class PoissonRegression:
 
         # Add a column of ones to X for the intercept
         X = np.hstack([np.ones((x.shape[0], 1)), x]) if self.use_bias else x
-        if self.offset is None:
-            self.offset = np.zeros(len(y))  # Default offset
-        self.weights = np.zeros(X.shape[1])  # Initialize weights (p+1,)
+        offset = np.zeros(len(y)) if self.offset is None else np.asarray(self.offset)
+        self.offset_ = offset
+
+        # Reset fitted state so that refitting does not accumulate history
+        self.information_matrix = {"iteration": [], "information": []}
+        self.loss_history = []
+        self.weights = _starting_weights(X, y, offset)
 
         # Store for statistics computation
         self.fitted_X = X
 
+        def objective(weights: np.ndarray) -> float:
+            """Poisson log-likelihood, omitting the constant -log(y!)."""
+            eta = np.clip(X @ weights + offset, -500, 500)
+            return float(np.sum(y * eta - np.exp(eta)))
+
         for iteration in range(self.max_iter):
             # Linear predictor
-            eta = X @ self.weights + self.offset
+            eta = X @ self.weights + offset
             # Clip eta to prevent overflow in exp(eta)
             eta = np.clip(eta, -500, 500)
             mu = np.exp(eta)  # Mean prediction (inverse link)
@@ -134,15 +185,15 @@ class PoissonRegression:
                     f"Unknown Fisher Information type: {self.information}. Use 'expected' or 'empirical'."
                 )
 
-            # Compute Poisson log-likelihood (excluding factorial term)
-            # The -log(y!) term is constant w.r.t. parameters and can be omitted for optimization
-            log_likelihood = np.sum(y * eta - mu)
-            self.loss_history.append(log_likelihood)
+            self.loss_history.append(objective(self.weights))
             self.information_matrix["iteration"].append(iteration)
             self.information_matrix["information"].append(information)
 
+            self.n_iter_ = iteration + 1
+
             # Update weights using Fisher scoring method
-            beta_new = self.weights + self.invert_matrix(information) @ score
+            step = self.invert_matrix(information) @ score
+            beta_new = _damped_update(objective, self.weights, step)
 
             # Check for convergence
             if np.linalg.norm(beta_new - self.weights) < self.epsilon:
@@ -165,7 +216,7 @@ class PoissonRegression:
         x = np.asarray(x, dtype=np.float64)
         # Add a column of ones to X for the intercept
         X = np.hstack([np.ones((x.shape[0], 1)), x]) if self.use_bias else x
-        eta = X @ self.weights + self.offset
+        eta = X @ self.weights + self.offset_
         mu = np.exp(eta)
         W = np.diag(mu)
         information = X.T @ W @ X
@@ -186,13 +237,13 @@ class PoissonRegression:
 
         if offset is None:
             # Use training offset, handling size mismatch
-            if self.offset is None:
+            if self.offset_ is None:
                 offset = np.zeros(X.shape[0])
 
-            elif len(self.offset) == 1:
-                offset = np.full(X.shape[0], self.offset[0])
-            elif len(self.offset) == X.shape[0]:
-                offset = self.offset
+            elif len(self.offset_) == 1:
+                offset = np.full(X.shape[0], self.offset_[0])
+            elif len(self.offset_) == X.shape[0]:
+                offset = self.offset_
             else:
                 # Default to zeros if training offset size doesn't match
                 offset = np.zeros(X.shape[0])
@@ -205,7 +256,7 @@ class PoissonRegression:
             raise ValueError("Model must be fitted before computing statistics.")
 
         # Compute information matrix
-        eta = self.fitted_X @ self.weights + self.offset
+        eta = self.fitted_X @ self.weights + self.offset_
         mu = np.exp(eta)
         W = np.diag(mu)
         information_matrix = self.fitted_X.T @ W @ self.fitted_X
@@ -328,7 +379,8 @@ class NegativeBinomialRegression:
         information: str = "expected",
     ) -> None:
         """
-        Poisson regression with a fixed alpha for dispersion adjustment.
+        Negative Binomial (NB2) regression with a fixed dispersion alpha,
+        Var(Y) = mu + alpha * mu^2.
 
         Parameters:
         - max_iter: Maximum number of iterations for optimization.
@@ -360,6 +412,8 @@ class NegativeBinomialRegression:
             "information": [],
         }
         self.loss_history: List[float] = []
+        self.offset_: Optional[np.ndarray] = None  # offset used in fit
+        self.n_iter_: int = 0
 
     @staticmethod
     def invert_matrix(matrix: np.ndarray, cond_threshold: float = 1e12) -> np.ndarray:
@@ -398,8 +452,7 @@ class NegativeBinomialRegression:
         Fit the Negative Binomial regression model using Fisher scoring.
         """
         # Extract feature names if x is a pandas DataFrame
-        if hasattr(x, "columns"):
-            self.feature_names = x.columns.tolist()
+        self.feature_names = x.columns.tolist() if hasattr(x, "columns") else None
 
         # Convert to numpy arrays
         x = np.asarray(x, dtype=np.float64)
@@ -407,52 +460,67 @@ class NegativeBinomialRegression:
 
         # Add intercept if necessary
         X = np.hstack([np.ones((x.shape[0], 1)), x]) if self.use_bias else x
-        if self.offset is None:
-            self.offset = np.zeros(len(y))  # Default offset
+        offset = np.zeros(len(y)) if self.offset is None else np.asarray(self.offset)
+        self.offset_ = offset
 
-        # Initialize weights (beta) to zero
-        self.weights = np.zeros(X.shape[1])
+        # Reset fitted state so that refitting does not accumulate history
+        self.information_matrix = {"iteration": [], "information": []}
+        self.loss_history = []
+
+        self.weights = _starting_weights(X, y, offset, self.alpha)
 
         # Store for statistics computation
         self.fitted_X = X
 
+        def objective(weights: np.ndarray) -> float:
+            """
+            Negative Binomial log-likelihood, omitting the terms that do not depend
+            on the coefficients. As alpha -> 0 it becomes the Poisson y * eta - mu.
+            """
+            eta = np.clip(X @ weights + offset, -500, 500)
+            mu = np.exp(eta)
+            log1p_amu = np.log1p(self.alpha * mu)
+            penalty = log1p_amu / self.alpha if self.alpha > 0 else mu
+            return float(np.sum(y * (eta - log1p_amu) - penalty))
+
         for iteration in range(self.max_iter):
             # Linear predictor
-            eta = X @ self.weights + self.offset
+            eta = X @ self.weights + offset
             # Clip eta to prevent overflow in exp(eta)
             eta = np.clip(eta, -500, 500)
             mu = np.exp(eta)  # Mean prediction (inverse link)
 
-            # Negative Binomial score vector
-            score = X.T @ (y - mu)
+            # Negative Binomial score vector. The log link is not canonical, so the
+            # residual carries the weight mu / Var(Y) = 1 / (1 + alpha * mu).
+            # Without it the root is the Poisson estimate.
+            weighted_residuals = (y - mu) / (1 + self.alpha * mu)
+            score = X.T @ weighted_residuals
 
             # Negative Binomial information matrix
             if self.information == "expected":
                 # Expected Fisher Information matrix
-                # For NB: Var(Y) = μ + α*μ² = μ(1 + α*μ)
-                variance = mu * (1 + self.alpha * mu)
-                # Ensure variance is not zero or inf
-                variance = np.clip(variance, 1e-10, 1e10)
-                W = np.diag(mu / variance)  # Weight matrix
+                # For NB: Var(Y) = μ + α*μ² = μ(1 + α*μ) and dμ/dη = μ, so the
+                # weight is μ² / Var(Y) = μ / (1 + α*μ)
+                W = np.diag(mu / (1 + self.alpha * mu))
                 information = X.T @ W @ X
             elif self.information == "empirical":
                 # Empirical Fisher Information matrix
-                residuals = y - mu
-                score_vectors = residuals[:, np.newaxis] * X
+                score_vectors = weighted_residuals[:, np.newaxis] * X
                 information = score_vectors.T @ score_vectors
             else:
                 raise ValueError(
                     f"Unknown Fisher Information type: {self.information}. Use 'expected' or 'empirical'."
                 )
 
-            # Compute Negative Binomial log-likelihood (simplified)
-            log_likelihood = np.sum(y * eta - mu)
-            self.loss_history.append(log_likelihood)
+            self.loss_history.append(objective(self.weights))
             self.information_matrix["iteration"].append(iteration)
             self.information_matrix["information"].append(information)
 
+            self.n_iter_ = iteration + 1
+
             # Update weights using Fisher scoring method
-            beta_new = self.weights + self.invert_matrix(information) @ score
+            step = self.invert_matrix(information) @ score
+            beta_new = _damped_update(objective, self.weights, step)
 
             # Check for convergence
             if np.linalg.norm(beta_new - self.weights) < self.epsilon:
@@ -475,7 +543,7 @@ class NegativeBinomialRegression:
         """
         x = np.asarray(x, dtype=np.float64)
         X = np.hstack([np.ones((x.shape[0], 1)), x]) if self.use_bias else x
-        eta = X @ self.weights + self.offset
+        eta = X @ self.weights + self.offset_
         mu = np.exp(eta)
         variance = mu * (1 + self.alpha * mu)
         W_diag = 1 / (self.phi * variance * (1 / mu) ** 2)
@@ -497,13 +565,13 @@ class NegativeBinomialRegression:
 
         if offset is None:
             # Use training offset, handling size mismatch
-            if self.offset is None:
+            if self.offset_ is None:
                 offset = np.zeros(X.shape[0])
 
-            elif len(self.offset) == 1:
-                offset = np.full(X.shape[0], self.offset[0])
-            elif len(self.offset) == X.shape[0]:
-                offset = self.offset
+            elif len(self.offset_) == 1:
+                offset = np.full(X.shape[0], self.offset_[0])
+            elif len(self.offset_) == X.shape[0]:
+                offset = self.offset_
             else:
                 # Default to zeros if training offset size doesn't match
                 offset = np.zeros(X.shape[0])
@@ -516,7 +584,7 @@ class NegativeBinomialRegression:
             raise ValueError("Model must be fitted before computing statistics.")
 
         # Compute information matrix using negative binomial variance structure
-        eta = self.fitted_X @ self.weights + self.offset
+        eta = self.fitted_X @ self.weights + self.offset_
         mu = np.exp(eta)
         variance = mu * (1 + self.alpha * mu)
         W_diag = 1 / (self.phi * variance * (1 / mu) ** 2)

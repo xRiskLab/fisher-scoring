@@ -21,14 +21,30 @@ assumed to come from a mixture: (1-ε)F + εG, where F is the true model and G
 is a contamination distribution. This provides resistance to outliers by
 down-weighting observations that are unlikely under the main model.
 
+The weights w_i are the posterior probabilities that an observation comes from F, so
+the weighted score sum_i w_i (y_i - p_i) x_i is the gradient of the mixture
+log-likelihood. The weights depend on the coefficients, so the weighted information
+sum_i w_i p_i (1 - p_i) x_i x_i' used for the steps overstates the precision of the
+estimates. With information="expected", standard errors therefore come from the
+observed information of the mixture,
+
+    sum_i [w_i p_i (1 - p_i) - w_i (1 - w_i) (y_i - p_i)^2] x_i x_i'
+
+(Louis, 1982); with information="empirical" they come from the outer product of the
+scores. Both are evaluated at the returned coefficients.
+
 References:
 
 Kevin P. Murphy. Probabilistic Machine Learning: An Introduction. MIT Press, 2022.
+
+Thomas A. Louis. Finding the Observed Information Matrix when Using the EM Algorithm.
+Journal of the Royal Statistical Society, Series B, 1982.
 """
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Union
+import warnings
+from typing import Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -104,6 +120,9 @@ class RobustLogisticRegression(ClassifierMixin, BaseEstimator):
         self.p_values: Optional[np.ndarray] = None
         self.lower_bound: Optional[np.ndarray] = None
         self.upper_bound: Optional[np.ndarray] = None
+        self.covariance_: Optional[np.ndarray] = None
+        self.n_iter_: int = 0
+        self._fit_data: Optional[Tuple[np.ndarray, np.ndarray]] = None
         self.is_fitted_: bool = False
         self.feature_names: Optional[List[str]] = None
         self.fitted_X: Optional[np.ndarray] = None
@@ -150,8 +169,6 @@ class RobustLogisticRegression(ClassifierMixin, BaseEstimator):
         else:
             cond = np.linalg.cond(matrix)
         if cond > cond_threshold:
-            import warnings
-
             warnings.warn(
                 f"Near-singular information matrix (condition number: {cond:.2e}). "
                 "Using pseudo-inverse. Results may be unreliable due to "
@@ -194,11 +211,15 @@ class RobustLogisticRegression(ClassifierMixin, BaseEstimator):
         y: VectorLike,
     ) -> RobustLogisticRegression:
         """Fit the robust logistic regression model using weighted Fisher scoring."""
-        if isinstance(X, pd.DataFrame):
-            self.feature_names = X.columns.tolist()
+        self.feature_names = X.columns.tolist() if isinstance(X, pd.DataFrame) else None
 
         X = np.array(X)
         y = np.array(y).reshape(-1)
+
+        # Reset fitted state so that refitting does not accumulate history
+        self.information_matrix = {"iteration": [], "information": []}
+        self.loss_history = []
+        self.beta_history = []
 
         # Store for statistics computation
         self.fitted_X = X.copy()
@@ -258,7 +279,9 @@ class RobustLogisticRegression(ClassifierMixin, BaseEstimator):
                     f"Iteration: {iteration + 1}, Weighted Log-Likelihood: {loss:.4f}, Avg Weight: {avg_weight:.3f}"
                 )
 
-                # Update beta using the robust Fisher scoring algorithm
+            self.n_iter_ = iteration + 1
+
+            # Update beta using the robust Fisher scoring algorithm
             beta_new = self.beta + self.invert_matrix(information_matrix) @ score
 
             # Check for convergence
@@ -274,19 +297,47 @@ class RobustLogisticRegression(ClassifierMixin, BaseEstimator):
             if iteration == self.max_iter - 1:
                 print("Maximum iterations reached without convergence.")
 
+        self._fit_data = (X, y)
         self.compute_statistics()
         self.is_fitted_ = True
         return self
 
+    def _mixture_information(self) -> np.ndarray:
+        """
+        Information of the mixture log-likelihood at the fitted coefficients.
+
+        Observed information (see the module docstring), or the outer product of the
+        scores if information="empirical" or if the observed information is not
+        positive definite, which can happen away from a maximum.
+        """
+        assert self._fit_data is not None and self.beta is not None
+        X, y = self._fit_data
+        p = self.logistic_function(X @ self.beta)
+        w = self._compute_robust_weights(X, y, p)
+        self.weights = w
+        scores = (w * (y - p))[:, np.newaxis] * X
+        empirical = np.asarray(scores.T @ scores)
+        if self.information == "empirical":
+            return empirical
+        curvature = w * p * (1 - p) - w * (1 - w) * (y - p) ** 2
+        observed = np.asarray((X.T * curvature) @ X)
+        if np.linalg.eigvalsh(observed)[0] <= 0:
+            warnings.warn(
+                "The observed information is not positive definite at the returned "
+                "coefficients, so they may not be a maximum. Standard errors use the "
+                "empirical information instead.",
+                stacklevel=4,
+            )
+            return empirical
+        return observed
+
     def compute_statistics(self) -> None:
         """Compute the standard errors, Wald statistic, p-values, and confidence intervals."""
-        if not self.information_matrix["information"]:
+        if self._fit_data is None:
             return
 
-        information_matrix = self.information_matrix["information"][-1]
-        information_matrix_inv = self.invert_matrix(information_matrix)
-
-        self.standard_errors = np.sqrt(np.diagonal(information_matrix_inv))
+        self.covariance_ = self.invert_matrix(self._mixture_information())
+        self.standard_errors = np.sqrt(np.diagonal(self.covariance_))
 
         # Handle division by zero
         std_errors_safe = np.where(
@@ -346,8 +397,8 @@ class RobustLogisticRegression(ClassifierMixin, BaseEstimator):
 
         logit = X @ self.beta
         proba = self.logistic_function(logit)
-        information_matrix = self.information_matrix["information"][-1]
-        cov_matrix = self.invert_matrix(information_matrix)
+        cov_matrix = self.covariance_
+        assert cov_matrix is not None
         z_crit = norm.ppf(1 - self.significance / 2)
 
         if method == "logit":

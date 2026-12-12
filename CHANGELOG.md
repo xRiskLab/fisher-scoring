@@ -1,5 +1,14 @@
 # Changelog
 
+- **Unreleased**
+  - **Fixed**: `NegativeBinomialRegression` did not fit a negative binomial model. The score lacked the weight 1 / (1 + alpha * mu), so a converged fit returned the Poisson coefficients, and the information used for the steps lacked a factor mu, so many fits diverged. Coefficients change; `loss_history` is now the negative binomial log-likelihood.
+  - **Fixed**: `PoissonRegression` and `NegativeBinomialRegression` start from the usual GLM starting values and halve steps that lower the log-likelihood. Fits to large counts (means of about 200 and more) previously stopped at `max_iter` far from the solution.
+  - **Fixed**: `FocalLossRegression` now maximizes the focal objective. It weighted negatives by (1 - p)^gamma instead of p^gamma and ignored the derivative of the weight, so the coefficients hardly depended on `gamma`. Standard errors are now sandwich standard errors. Coefficients, probabilities and standard errors change for `gamma > 0`; with `gamma = 0` the coefficients are unchanged.
+  - **Fixed**: The `DivergenceClassifier` intercept had the wrong sign: it used log(n_good / n_bad) although a higher score means Bad. `predict` and `predict_proba` change; the weights, the divergence and the ranking of scores do not.
+  - **Fixed**: `RobustLogisticRegression` standard errors and `predict_ci` ignored that the weights depend on the coefficients and were too small. They now use the observed information of the contamination mixture. Coefficients are unchanged.
+  - **Fixed**: Refitting no longer accumulates history or reuses a default offset of the old length, and `LogisticRegression` and `FocalLossRegression` no longer overwrite `max_iter` with the number of iterations used, which `clone` then copied. The count is in `n_iter_`; the offset used in `fit` is in `offset_`.
+  - **Validated**: Estimates and standard errors checked against Stata 12 (`tests/data/stata_crosscheck.do`).
+
 - **v2.0.7**
   - **Fixed**: `rich` and `scipy` are now declared runtime dependencies. Previously `import fisher_scoring` failed after a plain `pip install` with `No module named 'rich'`. matplotlib moved to an optional extra, `pip install "fisher-scoring[plot]"`, needed only for `utils.plot_observed_vs_predicted`.
   - **Fixed**: `BradleyTerry` and `MultinomialLogisticRegression` compute standard errors and the reported log-likelihood (`log_likelihood_`) at the returned coefficients rather than at the previous iterate, which mattered when a fit stopped at `max_iter`.
