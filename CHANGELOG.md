@@ -1,6 +1,6 @@
 # Changelog
 
-- **Unreleased**
+- **v2.1.0**
   - **New**: Added `FirthLogisticRegression`: bias-reduced logistic regression with the Jeffreys penalty, which stays finite under complete or quasi-complete separation. Estimates, standard errors and the penalized log-likelihood match Stata (`tests/data/stata_firth.do`).
   - **New**: Added `OrdinalLogisticRegression`: proportional-odds regression for ordered categories, with expected or empirical information and `parallel_slopes_test()` to check the proportional-odds assumption. Estimates, standard errors and the test match Stata's `ologit` and `suest` (`tests/data/stata_ologit.do`).
   - **Changed**: NumPy 2 is now required (`numpy>=2.0.0,<3.0.0`), and with it scikit-learn 1.4.2 or later.
