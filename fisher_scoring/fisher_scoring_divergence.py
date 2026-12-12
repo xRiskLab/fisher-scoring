@@ -87,7 +87,7 @@ class DivergenceClassifier(ClassifierMixin, BaseEstimator):
     use_bias : bool, default=True
         Whether to include an intercept term. When True, the intercept
         is set so that the score at the overall mean of X equals the
-        log population odds.
+        log population odds of Bad, log(n_bad / n_good).
     significance : float, default=0.05
         Significance level for confidence intervals on the weights.
     A_eq : array-like of shape (n_eq, n_features), optional
@@ -353,9 +353,10 @@ class DivergenceClassifier(ClassifierMixin, BaseEstimator):
 
         # Full beta vector (with optional bias)
         if self.use_bias:
-            # Set intercept so that score at overall mean = log pop odds
+            # Higher score = more likely Bad, so the score at the overall mean is
+            # the log population odds of Bad
             overall_mean = (n_good * mean_good + n_bad * mean_bad) / (n_good + n_bad)
-            log_pop_odds = np.log(n_good / n_bad) if n_bad > 0 else 0.0
+            log_pop_odds = np.log(n_bad / n_good) if min(n_good, n_bad) > 0 else 0.0
             self.bias_ = log_pop_odds - overall_mean @ W
             self.beta_ = np.concatenate([[self.bias_], W])
         else:

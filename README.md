@@ -62,7 +62,7 @@ Source: [Limitations of the Empirical Fisher Approximation for Natural Gradient 
   The `MultinomialLogisticRegression` model differs from standard statistical multinomial logistic regression by using all classes rather than $K - 1$. This approach allows multi-class classification problems to be converted to binary problems by calculating $1 - P_{Class=1}$. As in scikit-learn, the class coefficients are identified by summing to zero across classes; standard errors come from the full $pK \times pK$ Fisher information, so any contrast $\beta_k - \beta_j$ matches a reference-class fit such as statsmodels `MNLogit`.
 
 - **Focal Loss Regression**  
-  The `FocalLossRegression` class employs a non-standard focal log-likelihood function in its optimization process leveraging $\gamma$ to focus on difficult-to-classify examples.
+  The `FocalLossRegression` class maximizes the focal objective $\sum_i (1 - p_{t,i})^\gamma \log p_{t,i}$, where $p_t$ is the predicted probability of the observed class; $\gamma = 0$ gives logistic regression. For $\gamma > 0$ this is not a log-likelihood, so standard errors are sandwich standard errors, and the coefficients and fitted probabilities are not calibrated: coefficients are pulled toward 0 and probabilities toward 0.5.
   The focal loss function, originally developed for object detection, prioritizes difficult-to-classify examples—often the minority class—by reducing the contribution of easy-to-classify samples. It introduces a focusing parameter, *gamma*, which down-weights the influence of easily classified instances, thereby concentrating learning on challenging cases.
 
   Source: [Focal Loss for Dense Object Detection](https://arxiv.org/abs/1708.02002).
@@ -117,7 +117,7 @@ The `RobustLogisticRegression` class implements robust logistic regression using
 - **Outlier Resistance**: Automatic down-weighting of observations unlikely under the main model.
 - **Robust Weights**: Access to individual observation weights showing outlier identification.
 - **Fisher Scoring Framework**: Consistent with other models using both expected and empirical information matrices.
-- **Statistical Inference**: Complete inference statistics with robust standard errors and confidence intervals.
+- **Statistical Inference**: Standard errors and confidence intervals from the observed information of the contamination mixture, which accounts for the weights being estimated.
 - **Rich Output**: Beautiful formatted summaries with robust-specific metrics and diagnostics.
 
 ### Multinomial Logistic Regression
@@ -144,13 +144,13 @@ The `MultinomialLogisticRegression` class implements the Fisher Scoring algorith
 
 ### Focal Loss Regression
 
-The `FocalLossRegression` class implements the Fisher Scoring algorithm with focal loss, designed for imbalanced classification problems where the positive class is rare.
+The `FocalLossRegression` class fits logistic regression with focal loss, designed for imbalanced classification problems where the positive class is rare.
 
 **Parameters:**
 - `gamma`: Focusing parameter for focal loss.
 - `epsilon`: Convergence threshold for the algorithm.
 - `max_iter`: Maximum number of iterations for the algorithm.
-- `information`: Type of information matrix to use ('expected' or 'empirical').
+- `information`: Outer product of scores ('expected' or 'empirical') used for a step where the Hessian of the focal objective is not positive definite. Standard errors do not depend on it.
 - `use_bias`: Include a bias term in the model.
 - `verbose`: Enable verbose output.
 
@@ -192,7 +192,7 @@ The `PoissonRegression` class implements the Fisher Scoring algorithm for Poisso
 
 ### Negative Binomial Regression
 
-The `NegativeBinomialRegression` class implements the Fisher Scoring algorithm for Negative Binomial regression, suitable for overdispersed count data. Features enhanced robustness with comprehensive statistical inference and fixed critical implementation bugs.
+The `NegativeBinomialRegression` class implements the Fisher Scoring algorithm for Negative Binomial regression, suitable for overdispersed count data. The variance is $\mu + \alpha \mu^2$ with $\alpha$ fixed by the user, not estimated.
 
 **Parameters:**
 - `max_iter`: Maximum number of iterations for optimization.

@@ -15,7 +15,7 @@ in imbalanced classification problems. It is particularly suited for datasets
 where the positive class is rare and traditional logistic regression may underperform.
 
 Key Features:
-- Fisher Scoring optimization for robust parameter estimation.
+- Maximizes the focal objective itself, including the derivative of the focal weight.
 - Focal loss integration to prioritize hard-to-classify examples.
 - Designed for research and experimental use (not production-ready).
 
@@ -23,13 +23,29 @@ Usage:
 This implementation is experimental and should be used with caution.
 Extensive testing and validation are recommended for specific applications.
 
+Method:
+With pt the predicted probability of the observed class, the fit maximizes
+
+    sum_i (1 - pt_i)^gamma log(pt_i),
+
+which is the log-likelihood of logistic regression when gamma = 0. Steps use the
+negative Hessian, with step halving; where it is not positive definite (the objective
+is not concave for gamma > 0) they use an outer product of scores instead.
+
+For gamma > 0 the objective is not a log-likelihood, so the inverse information is not
+the covariance of the estimates. Standard errors use the sandwich H^-1 S H^-1, with H
+the negative Hessian and S the outer product of the per-observation scores. For the
+same reason the coefficients are not log-odds ratios of P(y = 1): they are pulled
+toward 0, and so are the fitted probabilities toward 0.5.
+
 References:
 - Tsung-Yi Lin et al. "Focal Loss for Dense Object Detection." ICCV 2017.
 """
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Union
+import warnings
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -47,6 +63,17 @@ from ._typing import MatrixLike, VectorLike
 class FocalLossRegression(ClassifierMixin, BaseEstimator):
     """
     Fisher Scoring Focal Loss Regression class.
+
+    Parameters:
+        gamma (float): Focusing parameter (>= 0); 0 gives logistic regression.
+        epsilon (float): Convergence threshold on the norm of the step.
+        max_iter (int): Maximum number of iterations.
+        information (str): Outer product of scores used for a step where the negative
+            Hessian is not positive definite: its expectation under the model
+            ("expected") or its observed value ("empirical").
+        significance (float): Significance level for confidence intervals.
+        use_bias (bool): Whether to include an intercept term.
+        verbose (bool): Whether to print iteration details.
     """
 
     def __init__(
@@ -81,6 +108,8 @@ class FocalLossRegression(ClassifierMixin, BaseEstimator):
         self.p_values: Optional[np.ndarray] = None
         self.lower_bound: Optional[np.ndarray] = None
         self.upper_bound: Optional[np.ndarray] = None
+        self.covariance_: Optional[np.ndarray] = None
+        self.n_iter_: int = 0
         self.is_fitted_: bool = False
         self.feature_names: Optional[List[str]] = None
         self.score_vectors = pd.DataFrame()
@@ -109,20 +138,55 @@ class FocalLossRegression(ClassifierMixin, BaseEstimator):
         y: np.ndarray, p: np.ndarray, gamma: float
     ) -> np.ndarray:
         """
-        Generate the focal parameter for the focal loss.
+        Focal weight (1 - pt)^gamma, with pt the probability of the observed class.
         """
-        mask_pos = y == 1
-        mask_neg = y == 0
+        pt = np.clip(np.where(y == 1, p, 1 - p), 1e-10, 1 - 1e-10)
+        return np.asarray((1 - pt) ** gamma)
 
-        pt = np.where(mask_pos, p, 1 - p)
-        pt = np.clip(pt, 1e-10, 1 - 1e-10)
-        pt[mask_pos] = (1 - pt[mask_pos]) ** gamma
-        pt[mask_neg] = pt[mask_neg] ** gamma
-        return pt
+    @staticmethod
+    def _score_factor(pt: np.ndarray, gamma: float) -> np.ndarray:
+        """
+        Derivative of (1 - pt)^gamma log(pt) in the log-odds of the observed class.
+        """
+        return np.asarray((1 - pt) ** gamma * (1 - pt - gamma * pt * np.log(pt)))
+
+    def _derivatives(
+        self, X: np.ndarray, y: np.ndarray, p: np.ndarray
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Per-observation scores and the negative Hessian of the focal objective.
+        """
+        g = self.gamma
+        pt = np.clip(np.where(y == 1, p, 1 - p), 1e-10, 1 - 1e-10)
+        sign = np.where(y == 1, 1.0, -1.0)
+        scores = (sign * self._score_factor(pt, g))[:, np.newaxis] * X
+        log_pt = np.log(pt)
+        curvature = (
+            pt
+            * (1 - pt) ** g
+            * ((1 - pt) * (2 * g + 1 + g * log_pt) - g**2 * pt * log_pt)
+        )
+        return np.asarray(scores), np.asarray((X.T * curvature) @ X)
+
+    def _step_matrix(
+        self, X: np.ndarray, p: np.ndarray, scores: np.ndarray, hessian: np.ndarray
+    ) -> np.ndarray:
+        """
+        Negative Hessian if positive definite, else an outer product of scores.
+        """
+        if np.linalg.eigvalsh(hessian)[0] > 1e-9 * np.trace(hessian) / len(hessian):
+            return hessian
+        if self.information == "empirical":
+            return np.asarray(scores.T @ scores)
+        expected = (
+            p * self._score_factor(p, self.gamma) ** 2
+            + (1 - p) * self._score_factor(1 - p, self.gamma) ** 2
+        )
+        return np.asarray((X.T * expected) @ X)
 
     def compute_loss(self, y: np.ndarray, p: np.ndarray) -> float:
         """
-        Compute the focal loss for logistic regression.
+        Compute the focal objective sum (1 - pt)^gamma log(pt) (higher is better).
         """
         pt = np.where(y == 1, p, 1 - p)
         pt = np.clip(pt, 1e-10, 1 - 1e-10)
@@ -144,8 +208,6 @@ class FocalLossRegression(ClassifierMixin, BaseEstimator):
         else:
             cond = np.linalg.cond(matrix)
         if cond > cond_threshold:
-            import warnings
-
             warnings.warn(
                 f"Near-singular information matrix (condition number: {cond:.2e}). "
                 "Using pseudo-inverse. Results may be unreliable due to "
@@ -163,85 +225,78 @@ class FocalLossRegression(ClassifierMixin, BaseEstimator):
 
     def fit(self, X: MatrixLike, y: VectorLike) -> FocalLossRegression:
         """
-        Fit the focal logistic regression model using Fisher scoring.
+        Fit the focal logistic regression model.
         """
+        if self.information not in ("expected", "empirical"):
+            raise ValueError(
+                f"Unknown Fisher Information type: {self.information}. Use 'expected' or 'empirical'."
+            )
+        if self.gamma < 0:
+            raise ValueError("gamma must be non-negative.")
 
-        if isinstance(X, pd.DataFrame):
-            self.feature_names = X.columns.tolist()
+        self.feature_names = X.columns.tolist() if isinstance(X, pd.DataFrame) else None
 
         X = np.array(X)
         y = np.array(y).reshape(-1)
-        n_features = X.shape[1]
 
         # Initialize bias term if use_bias is True
         if self.use_bias:
             X = np.hstack([np.ones((X.shape[0], 1)), X])
-            n_features += 1
 
-        # Initialize weights (beta) to zero
-        self.beta = np.zeros(n_features)
+        # Reset fitted state so that refitting does not accumulate history
+        self.beta = np.zeros(X.shape[1])
+        self.loss_history = []
+        self.beta_history = []
+        self.iteration_list = []
+        self.information_list = []
+        self.information_matrix = {
+            "iteration": self.iteration_list,
+            "information": self.information_list,
+        }
+
+        p = self.logistic_function(X @ self.beta)
+        loss = self.compute_loss(y, p)
 
         for iteration in range(self.max_iter):
-            p = self.logistic_function(X @ self.beta)
-            pt = self.generate_focal_parameter(y, p, self.gamma)
-
-            # Adjust weights so that their sum equals the sample size
-            pt /= len(y) / np.sum(pt)
-
-            score_vector = (y - p)[:, np.newaxis] * X * pt[:, np.newaxis]
-            score = np.sum(score_vector, axis=0)
-
-            # Select information matrix based on expected or empirical Fisher information
-            if self.information == "expected":
-                # Expected Fisher Information matrix
-                W_diag = (p * (1 - p) * pt).ravel()
-                information_matrix = (X.T * W_diag) @ X
-            elif self.information == "empirical":
-                # Empirical Fisher Information matrix
-                score_vector = (y - p).reshape(X.shape[0], 1, 1)
-                X_vector = X.reshape(X.shape[0], 1, -1)
-                information_matrix = np.sum(
-                    X_vector.transpose(0, 2, 1)
-                    @ score_vector
-                    @ score_vector.transpose(0, 2, 1)
-                    @ X_vector
-                    * pt.reshape(-1, 1, 1),
-                    axis=0,
-                )
-            else:
-                raise ValueError(
-                    f"Unknown Fisher Information type: {self.information}. Use 'expected' or 'empirical'."
-                )
+            scores, hessian = self._derivatives(X, y, p)
+            step_matrix = self._step_matrix(X, p, scores, hessian)
 
             self.iteration_list.append(iteration)
-            self.information_list.append(information_matrix)
-
-            loss = self.compute_loss(y, p)
-            focal_loss = -loss / X.shape[0]
-
+            self.information_list.append(step_matrix)
             self.loss_history.append(loss)
+            self.n_iter_ = iteration + 1
 
             if self.verbose:
                 if iteration == 0:
                     print("Starting Fisher Scoring Iterations...")
-                print(f"Iteration: {iteration + 1}, Focal Loss: {focal_loss:.4f}")
+                print(
+                    f"Iteration: {iteration + 1}, Focal Loss: {-loss / X.shape[0]:.4f}"
+                )
 
-            # Update beta using the Fisher Scoring update rule
-            beta_new = self.beta + self.invert_matrix(information_matrix) @ score
+            # Take the step, halving it while it lowers the objective
+            step = self.invert_matrix(step_matrix) @ scores.sum(axis=0)
+            target = loss - 1e-10 * (1 + abs(loss))
+            for _ in range(40):
+                p = self.logistic_function(X @ (self.beta + step))
+                loss = self.compute_loss(y, p)
+                if loss >= target:
+                    break
+                step = step / 2
+            self.beta = self.beta + step
+            self.beta_history.append(self.beta.copy())
 
             # Check for convergence
-            if np.linalg.norm(beta_new - self.beta) < self.epsilon:
+            if np.linalg.norm(step) < self.epsilon:
                 if self.verbose:
                     print(f"Convergence reached after {iteration + 1} iterations.")
-                self.beta = beta_new
-                self.max_iter = iteration + 1
                 break
+        else:
+            print("Maximum iterations reached without convergence.")
 
-            self.beta = beta_new
-            self.beta_history.append(self.beta.copy())
-            if iteration == self.max_iter - 1:
-                print("Maximum iterations reached without convergence.")
-                self.max_iter = iteration + 1
+        # Sandwich covariance at the returned coefficients
+        scores, hessian = self._derivatives(X, y, p)
+        bread = self.invert_matrix(hessian)
+        self.covariance_ = np.asarray(bread @ (scores.T @ scores) @ bread)
 
         self.compute_statistics()
         self.is_fitted_ = True
@@ -251,11 +306,8 @@ class FocalLossRegression(ClassifierMixin, BaseEstimator):
         """
         Compute the standard errors, Wald statistic, p-values, and confidence intervals.
         """
-        information_matrix = self.information_list[-1]  # Information at the MLE
-
-        information_matrix_inv = self.invert_matrix(information_matrix)
-
-        self.standard_errors = np.sqrt(np.diagonal(information_matrix_inv))
+        assert self.covariance_ is not None
+        self.standard_errors = np.sqrt(np.diagonal(self.covariance_))
 
         # Handle division by zero
         if self.standard_errors.any() == 0:
@@ -308,8 +360,8 @@ class FocalLossRegression(ClassifierMixin, BaseEstimator):
 
         logit = X @ self.beta
         proba = self.logistic_function(logit)
-        information_matrix = self.information_matrix["information"][-1]
-        cov_matrix = self.invert_matrix(information_matrix)
+        cov_matrix = self.covariance_
+        assert cov_matrix is not None
         z_crit = norm.ppf(1 - self.significance / 2)  # Critical value for CI
 
         if method == "logit":
