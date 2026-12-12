@@ -177,7 +177,7 @@ class BradleyTerry(BaseEstimator):
             1 / (1 + np.exp(-np.abs(z))),
             np.exp(-np.abs(z)) / (1 + np.exp(-np.abs(z))),
         )
-        return np.clip(p, 1e-10, 1 - 1e-10)
+        return np.asarray(np.clip(p, 1e-10, 1 - 1e-10))
 
     @staticmethod
     def compute_loss(

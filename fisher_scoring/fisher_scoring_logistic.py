@@ -102,7 +102,7 @@ class LogisticRegression(ClassifierMixin, BaseEstimator):
         """
         z = np.asarray(z, dtype=np.float64)
         p = np.where(z >= 0, 1 / (1 + np.exp(-z)), np.exp(z) / (1 + np.exp(z)))
-        return np.clip(p, 1e-10, 1 - 1e-10)
+        return np.asarray(np.clip(p, 1e-10, 1 - 1e-10))
 
     @staticmethod
     def compute_loss(y: np.ndarray, p: np.ndarray) -> float:
