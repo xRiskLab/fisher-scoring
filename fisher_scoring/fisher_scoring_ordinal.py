@@ -30,7 +30,7 @@ Ordinal Logistic Regression. Biometrics, 46(4), 1990.
 from __future__ import annotations
 
 import warnings
-from typing import Any, Dict, List, NamedTuple, Tuple
+from typing import Any, Dict, List, NamedTuple, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -280,7 +280,12 @@ class OrdinalLogisticRegression(ClassifierMixin, BaseEstimator):
                 raise ValueError("y contains missing values.")
             present, y_idx = np.unique(codes, return_inverse=True)
             return np.asarray(values.categories)[present], y_idx
-        labels = np.asarray(y)
+        if isinstance(
+            values, pd.api.extensions.ExtensionArray
+        ) and pd.api.types.is_numeric_dtype(values.dtype):
+            # Nullable pandas numbers and booleans would become an object array
+            values = values.to_numpy(dtype=np.float64, na_value=np.nan)
+        labels = np.asarray(values)
         if labels.ndim == 2 and labels.shape[1] == 1:
             labels = labels[:, 0]
         if labels.ndim != 1:
@@ -296,21 +301,24 @@ class OrdinalLogisticRegression(ClassifierMixin, BaseEstimator):
         classes, y_idx = np.unique(labels, return_inverse=True)
         return classes, y_idx
 
-    def fit(self, X: MatrixLike, y: VectorLike) -> OrdinalLogisticRegression:
+    def fit(
+        self, X: MatrixLike, y: Union[VectorLike, pd.Categorical]
+    ) -> OrdinalLogisticRegression:
         """Fit the model to features X and ordered categories y."""
         if self.information not in ("expected", "empirical"):
             raise ValueError("information must be 'expected' or 'empirical'.")
-        if not self.epsilon > 0:
-            raise ValueError("epsilon must be positive.")
-        if self.max_iter < 1:
-            raise ValueError("max_iter must be at least 1.")
+        if not 0 < self.epsilon < np.inf:
+            raise ValueError("epsilon must be positive and finite.")
+        if not isinstance(self.max_iter, (int, np.integer)) or self.max_iter < 1:
+            raise ValueError("max_iter must be an integer of at least 1.")
         if not 0 < self.significance < 1:
             raise ValueError("significance must be between 0 and 1.")
 
         feature_names = (
             [str(name) for name in X.columns] if isinstance(X, pd.DataFrame) else None
         )
-        design = np.asarray(check_array(X, dtype=np.float64), dtype=np.float64)
+        # Copied because parallel_slopes_test uses the training data again later
+        design = np.array(check_array(X, dtype=np.float64), dtype=np.float64)
         classes, y_idx = self._encode_target(y)
         if len(y_idx) != len(design):
             raise ValueError("X and y have different numbers of rows.")
@@ -388,8 +396,22 @@ class OrdinalLogisticRegression(ClassifierMixin, BaseEstimator):
             raise NotFittedError("Call fit before using this estimator.")
 
     def predict_proba(self, X: MatrixLike) -> np.ndarray:
-        """Predict the probability of each category, in the order of classes_."""
+        """
+        Predict the probability of each category, in the order of classes_.
+
+        If the model was fitted on a DataFrame, the columns of a DataFrame X are
+        matched by name.
+        """
         self._check_is_fitted()
+        if isinstance(X, pd.DataFrame) and self.feature_names is not None:
+            names = [str(name) for name in X.columns]
+            if names != self.feature_names:
+                if sorted(names) != sorted(self.feature_names):
+                    raise ValueError(
+                        "X has different columns than the training data; expected "
+                        f"{self.feature_names}, got {names}."
+                    )
+                X = X.iloc[:, [names.index(name) for name in self.feature_names]]
         design = np.asarray(check_array(X, dtype=np.float64), dtype=np.float64)
         if design.shape[1] != self.n_features_in_:
             raise ValueError(

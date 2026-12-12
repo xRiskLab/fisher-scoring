@@ -132,6 +132,32 @@ def test_ordered_categorical_keeps_its_order(data):
     assert set(model.predict(X)) <= set(names)
 
 
+def test_columns_are_matched_by_name(data):
+    X, y = data
+    frame = pd.DataFrame(X, columns=["a", "b"])
+    model = OrdinalLogisticRegression().fit(frame, y)
+    assert_array_equal(
+        model.predict_proba(frame[["b", "a"]]), model.predict_proba(frame)
+    )
+    with pytest.raises(ValueError, match="different columns"):
+        model.predict_proba(frame.rename(columns={"a": "c"}))
+
+
+def test_numeric_labels(data):
+    """Labels need not be 0..K-1, and nullable pandas numbers are accepted."""
+    X, y = data
+    labels = np.array([10, 25, 30, 90])[y]
+    model = OrdinalLogisticRegression().fit(X, labels)
+    assert_array_equal(model.classes_, [10, 25, 30, 90])
+    best = model.predict_proba(X).argmax(axis=1)
+    assert_array_equal(model.predict(X), model.classes_[best])
+    nullable = pd.Series(labels, dtype="Int64")
+    assert_array_equal(OrdinalLogisticRegression().fit(X, nullable).beta, model.beta)
+    nullable[0] = pd.NA
+    with pytest.raises(ValueError, match="missing"):
+        OrdinalLogisticRegression().fit(X, nullable)
+
+
 def test_unordered_labels_are_rejected(data):
     X, y = data
     names = np.array(["low", "medium", "high", "worst"])[y]
@@ -154,6 +180,9 @@ def test_invalid_input(data):
         OrdinalLogisticRegression().fit(X, np.where(y == 0, np.nan, y))
     with pytest.raises(ValueError, match="information"):
         OrdinalLogisticRegression(information="observed").fit(X, y)
+    for setting in ({"epsilon": np.inf}, {"epsilon": 0}, {"max_iter": 10.0}):
+        with pytest.raises(ValueError, match=next(iter(setting))):
+            OrdinalLogisticRegression(**setting).fit(X, y)
     with pytest.raises(NotFittedError):
         OrdinalLogisticRegression().predict(X)
     with pytest.raises(ValueError, match="number of features"):
@@ -200,7 +229,9 @@ def test_parallel_slopes(data):
     varying = low.astype(int) + (low & high)
     result = OrdinalLogisticRegression().fit(X, varying).parallel_slopes_test()
     assert result.table.loc["Beta 0", "p_value"] < 1e-6
-    assert result.slopes.shape == (2, 2)
+    for k in (0, 1):
+        binary = LogisticRegression().fit(X, varying > k)
+        assert_allclose(result.slopes[k], binary.beta[1:], rtol=1e-6)
     assert (
         OrdinalLogisticRegression()
         .fit(X, y)
@@ -210,6 +241,15 @@ def test_parallel_slopes(data):
     )
     with pytest.raises(ValueError, match="three categories"):
         OrdinalLogisticRegression().fit(X, y > 1).parallel_slopes_test()
+
+
+def test_training_data_is_copied(data):
+    X, y = data
+    X = X.copy()
+    model = OrdinalLogisticRegression().fit(X, y)
+    before = model.parallel_slopes_test().table
+    X[:] = 0
+    pd.testing.assert_frame_equal(model.parallel_slopes_test().table, before)
 
 
 def test_sklearn_compatibility(data):
@@ -224,8 +264,9 @@ def test_sklearn_compatibility(data):
 def test_display_summary(data, capsys):
     X, y = data
     model = OrdinalLogisticRegression().fit(pd.DataFrame(X, columns=["a", "b"]), y)
-    assert len(model.summary()["betas"]) == 5
+    assert_array_equal(model.summary()["betas"], np.r_[model.coef_[0], model.cutoffs_])
     model.display_summary()
     output = capsys.readouterr().out
     assert "cutoff 0 | 1" in output
     assert "LR chi2(2)" in output
+    assert all(f"{value:.4f}" in output for value in model.beta)
