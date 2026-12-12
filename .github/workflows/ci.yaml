@@ -133,7 +133,7 @@ jobs:
         cd /tmp && MPLBACKEND=Agg /tmp/clean/bin/python -c "from fisher_scoring.utils import plot_observed_vs_predicted; plot_observed_vs_predicted([0, 1, 2], [0.5, 1.5, 2.0])"
 
   type-check:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # ubuntu-latest (26.04) has no Python 3.9
     strategy:
       matrix:
         python-version: ['3.9', '3.11', '3.12']
