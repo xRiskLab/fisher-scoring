@@ -17,7 +17,8 @@ jobs:
         include:
           - python-version: '3.9'
             python-version-short: 'py39'
-            sklearn-version: '1.3.0'
+            # First release that supports NumPy 2
+            sklearn-version: '1.4.2'
           - python-version: '3.10'
             python-version-short: 'py310'
             sklearn-version: '1.4.2'
