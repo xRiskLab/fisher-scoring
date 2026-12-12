@@ -7,6 +7,7 @@ from .fisher_scoring_firth import FirthLogisticRegression
 from .fisher_scoring_focal import FocalLossRegression
 from .fisher_scoring_logistic import LogisticRegression
 from .fisher_scoring_multinomial import MultinomialLogisticRegression
+from .fisher_scoring_ordinal import OrdinalLogisticRegression
 from .fisher_scoring_poisson import NegativeBinomialRegression, PoissonRegression
 from .fisher_scoring_robust import RobustLogisticRegression
 
@@ -48,6 +49,7 @@ __all__ = [
     "LogisticRegression",
     "MultinomialLogisticRegression",
     "NegativeBinomialRegression",
+    "OrdinalLogisticRegression",
     "PoissonRegression",
     "RobustLogisticRegression",
     "pairs_from_counts",
