@@ -6,8 +6,9 @@ import pytest
 import statsmodels.api as sm
 from numpy.testing import assert_allclose
 from scipy.special import expit
+from sklearn.exceptions import NotFittedError
 
-from fisher_scoring import LogisticRegression
+from fisher_scoring import FirthLogisticRegression, LogisticRegression
 
 
 @pytest.fixture
@@ -78,3 +79,22 @@ def test_offset_validation(data):
             method(X)
     model.fit(X, y)  # refitting without an offset clears the requirement
     model.predict_proba(X)
+
+
+@pytest.mark.parametrize("estimator", [LogisticRegression, FirthLogisticRegression])
+def test_score(data, estimator):
+    X, y, offset = data
+    model = estimator().fit(X, y, offset=offset)
+    accuracy = np.mean(model.predict(X, offset=offset) == y)
+    assert model.score(X, y, offset=offset) == pytest.approx(accuracy)
+    with pytest.raises(ValueError, match="pass offset"):
+        model.score(X, y)
+
+
+def test_failed_refit_is_not_fitted(data):
+    X, y, offset = data
+    model = LogisticRegression().fit(X, y)
+    with pytest.raises(ValueError, match="offset"):
+        model.fit(X, y, offset=offset[:-1])
+    with pytest.raises(NotFittedError):
+        model.predict(X)

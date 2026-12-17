@@ -1,7 +1,8 @@
 # Changelog
 
 - **v2.2.0**
-  - **New**: `LogisticRegression` and `FirthLogisticRegression` accept a known `offset` in `fit`, `predict`, `predict_proba` and `predict_ci`. A model fitted with an offset requires one for prediction. Fits without an offset are unchanged.
+  - **New**: `LogisticRegression` and `FirthLogisticRegression` accept a known `offset` in `fit`, `predict`, `predict_proba`, `predict_ci` and `score`. A model fitted with an offset requires one for prediction. Fits without an offset are unchanged.
+  - **Fixed**: A `LogisticRegression` refit that raises an error no longer leaves the model marked as fitted.
   - **Validated**: `LogisticRegression` estimates and standard errors with an offset match statsmodels `GLM`; Firth estimates match direct maximization of the penalized likelihood.
 
 - **v2.1.0**

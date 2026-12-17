@@ -6,6 +6,7 @@ import pytest
 from numpy.testing import assert_allclose
 from scipy.optimize import minimize
 from scipy.special import expit
+from scipy.stats import norm
 from sklearn.base import clone
 from sklearn.exceptions import ConvergenceWarning, NotFittedError
 from sklearn.model_selection import cross_val_score
@@ -153,9 +154,14 @@ def test_offset_matches_direct_optimization(information):
         model.predict_proba(X, offset=offset)[:, 1],
         expit(design @ model.beta + offset),
     )
-    ci = model.predict_ci(X, offset=offset)
-    p = model.predict_proba(X, offset=offset)[:, 1]
-    assert ((ci[:, 0] < p) & (p < ci[:, 1])).all()
+    eta = design @ model.beta + offset
+    w = expit(eta) * expit(-eta)
+    covariance = np.linalg.inv((design.T * w) @ design)
+    margin = norm.ppf(0.975) * np.sqrt(np.diag(design @ covariance @ design.T))
+    assert_allclose(
+        model.predict_ci(X, offset=offset),
+        np.column_stack((expit(eta - margin), expit(eta + margin))),
+    )
 
 
 def test_stagewise_fit_with_fitted_offset():
@@ -179,6 +185,7 @@ def test_stagewise_fit_with_fitted_offset():
         nested.predict_proba(stage2),
         atol=1e-9,
     )
+    assert_allclose(np.r_[one.beta, 0, 0] + two.beta, nested.beta, atol=1e-7)
     p = two.predict_proba(stage2, offset=offset)[:, 1]
     assert_allclose(p[[0, 12, 42, 62]], [0.5 / 13, 6.5 / 31, 8.5 / 21, 9.5 / 10])
 

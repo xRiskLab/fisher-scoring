@@ -50,6 +50,7 @@ from scipy.special import xlogy
 from scipy.stats import norm
 from sklearn.base import BaseEstimator, ClassifierMixin
 from sklearn.exceptions import NotFittedError
+from sklearn.metrics import accuracy_score
 
 from ._typing import MatrixLike, VectorLike
 
@@ -181,6 +182,7 @@ class LogisticRegression(ClassifierMixin, BaseEstimator):
 
         ``offset`` is added to the linear predictor with coefficient one.
         """
+        self.is_fitted_ = False
         self.feature_names = X.columns.tolist() if isinstance(X, pd.DataFrame) else None
 
         X = np.array(X)
@@ -324,6 +326,18 @@ class LogisticRegression(ClassifierMixin, BaseEstimator):
         """
         predicted_proba = self.predict_proba(X, offset)[:, 1]
         return (predicted_proba > 0.5).astype(int)
+
+    def score(  # type: ignore[override]
+        self,
+        X: MatrixLike,
+        y: VectorLike,
+        sample_weight: Optional[VectorLike] = None,
+        offset: Optional[VectorLike] = None,
+    ) -> float:
+        """Return the accuracy of the predicted labels."""
+        return float(
+            accuracy_score(y, self.predict(X, offset), sample_weight=sample_weight)
+        )
 
     def predict_ci(
         self,

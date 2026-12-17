@@ -85,13 +85,13 @@ The `LogisticRegression` class is a custom implementation of logistic regression
 - `fit(X, y, offset=None)`: Fit the model to the data.
 - `predict(X, offset=None)`: Predict target labels for input data.
 - `predict_proba(X, offset=None)`: Predict class probabilities for input data.
-- `predict_ci(X, offset=None)`: Predict class probabilities with confidence intervals.
+- `predict_ci(X, method="logit", offset=None)`: Predict class probabilities with confidence intervals.
 - `get_params()`: Get model parameters.
 - `set_params(**params)`: Set model parameters.
 - `summary()`: Get a summary of model parameters, standard errors, p-values, and confidence intervals.
 - `display_summary()`: Display a summary of model parameters, standard errors, p-values, and confidence intervals.
 
-**Offset:** `fit(X, y, offset=...)` adds a known term to the log odds with coefficient one. `predict`, `predict_proba` and `predict_ci` then require an `offset` as well.
+**Offset:** `fit(X, y, offset=...)` adds a known term to the log odds with coefficient one. `predict`, `predict_proba`, `predict_ci` and `score` then require an `offset` as well.
 
 ```python
 first = LogisticRegression().fit(X[["x1"]], y)
