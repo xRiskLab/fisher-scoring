@@ -82,14 +82,24 @@ The `LogisticRegression` class is a custom implementation of logistic regression
 - `significance`: Significance level for computing confidence intervals.
 
 **Methods:**
-- `fit(X, y)`: Fit the model to the data.
-- `predict(X)`: Predict target labels for input data.
-- `predict_proba(X)`: Predict class probabilities for input data.
-- `predict_ci(X)`: Predict class probabilities with confidence intervals.
+- `fit(X, y, offset=None)`: Fit the model to the data.
+- `predict(X, offset=None)`: Predict target labels for input data.
+- `predict_proba(X, offset=None)`: Predict class probabilities for input data.
+- `predict_ci(X, method="logit", offset=None)`: Predict class probabilities with confidence intervals.
 - `get_params()`: Get model parameters.
 - `set_params(**params)`: Set model parameters.
 - `summary()`: Get a summary of model parameters, standard errors, p-values, and confidence intervals.
 - `display_summary()`: Display a summary of model parameters, standard errors, p-values, and confidence intervals.
+
+**Offset:** `fit(X, y, offset=...)` adds a known term to the log odds with coefficient one. `predict`, `predict_proba`, `predict_ci` and `score` then require an `offset` as well.
+
+```python
+first = LogisticRegression().fit(X[["x1"]], y)
+log_odds = first.beta[0] + X[["x1"]].to_numpy() @ first.beta[1:]
+update = LogisticRegression().fit(X[["x1", "x2"]], y, offset=log_odds)  # change in the coefficients
+```
+
+Standard errors treat the offset as known. In the example it is estimated from the same outcomes, so they are too large. Because the second model keeps the terms of the first, the variance of the change in log odds is the variance of the new log odds minus that of the old, each from an ordinary fit without an offset. This is a large-sample result for correctly specified models.
 
 ### Firth Logistic Regression
 
@@ -122,6 +132,8 @@ information at the final coefficients in either mode. These are approximate
 Wald statistics, not penalized profile-likelihood intervals or robust sandwich
 statistics. Inputs must have 0/1 targets and a full-column-rank design, including
 the intercept if `use_bias=True`; a single observed outcome is supported.
+
+`fit` and the prediction methods accept an `offset`, as in `LogisticRegression`.
 
 Additional fitted attributes include `coef_`, `intercept_`, `covariance_`,
 `n_iter_`, and `converged_`. Failure to converge emits `ConvergenceWarning`

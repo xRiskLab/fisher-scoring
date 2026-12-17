@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import warnings
-from typing import Dict, Union
+from typing import Dict, Optional, Union
 
 import numpy as np
 import pandas as pd
@@ -29,6 +29,12 @@ class FirthLogisticRegression(LogisticRegression):
 
     Targets must be 0/1; a single observed outcome is allowed. The design,
     including the optional intercept, must have full column rank.
+
+    ``fit`` accepts a known ``offset`` on the log-odds scale. A model fitted
+    with an offset needs one for prediction too. Standard errors treat the
+    offset as known. If it is the fitted log odds of an earlier regression on
+    the same outcomes whose terms the new model keeps, they are too large.
+
     ``loss_history`` contains ordinary log likelihoods;
     ``penalized_loss_history_`` contains penalized log likelihoods.
     """
@@ -51,10 +57,13 @@ class FirthLogisticRegression(LogisticRegression):
 
     @staticmethod
     def _state(
-        X: np.ndarray, y: np.ndarray, beta: np.ndarray
+        X: np.ndarray,
+        y: np.ndarray,
+        beta: np.ndarray,
+        offset: Union[float, np.ndarray] = 0.0,
     ) -> tuple[float, float, np.ndarray, np.ndarray, np.ndarray]:
         """Evaluate the objective, expected information and adjusted score."""
-        eta = X @ beta
+        eta = X @ beta + offset
         p = expit(eta)
         weights = expit(eta) * expit(-eta)
         information = (X.T * weights) @ X
@@ -70,8 +79,13 @@ class FirthLogisticRegression(LogisticRegression):
         score = X.T @ (y - p + leverage * (0.5 - p))
         return objective, log_likelihood, p, information, score
 
-    def fit(self, X: MatrixLike, y: VectorLike) -> FirthLogisticRegression:
-        """Fit with adjusted-score updates and penalized-likelihood step halving."""
+    def fit(
+        self, X: MatrixLike, y: VectorLike, offset: Optional[VectorLike] = None
+    ) -> FirthLogisticRegression:
+        """Fit with adjusted-score updates and penalized-likelihood step halving.
+
+        ``offset`` is added to the linear predictor with coefficient one.
+        """
         self.is_fitted_ = False
         if self.information not in ("expected", "empirical"):
             raise ValueError("information must be 'expected' or 'empirical'.")
@@ -87,6 +101,8 @@ class FirthLogisticRegression(LogisticRegression):
         y = np.asarray(y, dtype=np.float64)
         if not np.isin(y, [0, 1]).all():
             raise ValueError("Firth logistic regression requires binary 0/1 targets.")
+        off = self._check_offset(offset, len(X))
+        self._has_offset = offset is not None
         self.n_features_in_ = X.shape[1]
         self.classes_ = np.array([0, 1])
         if self.use_bias:
@@ -100,7 +116,7 @@ class FirthLogisticRegression(LogisticRegression):
         self.information_matrix = {"iteration": [], "information": []}
         self.converged_ = False
         self.n_iter_ = 0
-        state = self._state(X, y, self.beta)
+        state = self._state(X, y, self.beta, off)
         if not np.isfinite(state[0]):
             raise ValueError("Expected information is numerically singular.")
         self.penalized_loss_history_.append(state[0])
@@ -125,7 +141,7 @@ class FirthLogisticRegression(LogisticRegression):
                     scoring = expected
                     step = expected_step.copy()
                 candidate = self.beta + step
-                candidate_state = self._state(X, y, candidate)
+                candidate_state = self._state(X, y, candidate, off)
                 # Allow roundoff at a stationary point, but not substantive decreases.
                 slack = 1e-14 * (1 + abs(objective))
                 if (
@@ -199,15 +215,23 @@ class FirthLogisticRegression(LogisticRegression):
             )
         return np.column_stack((np.ones(len(X)), X)) if self.use_bias else X
 
-    def predict_proba(self, X: MatrixLike) -> np.ndarray:
+    def predict_proba(
+        self, X: MatrixLike, offset: Optional[VectorLike] = None
+    ) -> np.ndarray:
         """Predict probabilities for classes 0 and 1."""
-        p = expit(self._prediction_design(X) @ self.beta)
+        design = self._prediction_design(X)
+        p = expit(design @ self.beta + self._prediction_offset(offset, len(design)))
         return np.column_stack((1 - p, p))
 
-    def predict_ci(self, X: MatrixLike, method: str = "logit") -> np.ndarray:
+    def predict_ci(
+        self,
+        X: MatrixLike,
+        method: str = "logit",
+        offset: Optional[VectorLike] = None,
+    ) -> np.ndarray:
         """Return approximate Wald probability intervals using expected information."""
         design = self._prediction_design(X)
-        eta = design @ self.beta
+        eta = design @ self.beta + self._prediction_offset(offset, len(design))
         se = np.sqrt(
             np.maximum(np.sum((design @ self.covariance_) * design, axis=1), 0)
         )
