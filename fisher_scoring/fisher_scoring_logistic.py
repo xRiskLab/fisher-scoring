@@ -57,7 +57,14 @@ from ._typing import MatrixLike, VectorLike
 class LogisticRegression(ClassifierMixin, BaseEstimator):
     """
     Fisher Scoring Logistic Regression class.
+
+    ``fit`` accepts a known ``offset`` on the log-odds scale. A model fitted
+    with an offset needs one for prediction too. Standard errors treat the
+    offset as known. If it is the fitted log odds of an earlier regression on
+    the same outcomes whose terms the new model keeps, they are too large.
     """
+
+    _has_offset: bool = False
 
     def __init__(
         self,
@@ -144,16 +151,42 @@ class LogisticRegression(ClassifierMixin, BaseEstimator):
         except np.linalg.LinAlgError:
             return np.linalg.pinv(matrix)
 
+    @staticmethod
+    def _check_offset(offset: Optional[VectorLike], n: int) -> np.ndarray:
+        """Return the offset as a finite vector of length n (zeros if None)."""
+        if offset is None:
+            return np.zeros(n)
+        values = np.asarray(offset, dtype=np.float64)
+        if values.ndim == 2 and values.shape[1] == 1:
+            values = values[:, 0]
+        if values.shape != (n,):
+            raise ValueError(f"offset must have length {n}.")
+        if not np.isfinite(values).all():
+            raise ValueError("offset must be finite.")
+        return values
+
+    def _prediction_offset(self, offset: Optional[VectorLike], n: int) -> np.ndarray:
+        if offset is None and self._has_offset:
+            raise ValueError("The model was fitted with an offset; pass offset.")
+        return self._check_offset(offset, n)
+
     def fit(
         self,
         X: MatrixLike,
         y: VectorLike,
+        offset: Optional[VectorLike] = None,
     ) -> LogisticRegression:
-        """Fit the logistic regression model using Fisher scoring."""
+        """
+        Fit the logistic regression model using Fisher scoring.
+
+        ``offset`` is added to the linear predictor with coefficient one.
+        """
         self.feature_names = X.columns.tolist() if isinstance(X, pd.DataFrame) else None
 
         X = np.array(X)
         y = np.array(y).reshape(-1)
+        off = self._check_offset(offset, X.shape[0])
+        self._has_offset = offset is not None
 
         # Reset fitted state so that refitting does not accumulate history
         self.information_matrix = {"iteration": [], "information": []}
@@ -170,7 +203,7 @@ class LogisticRegression(ClassifierMixin, BaseEstimator):
         self.beta = np.zeros(X.shape[1])
 
         for iteration in range(self.max_iter):
-            p = self.logistic_function(X @ self.beta)
+            p = self.logistic_function(X @ self.beta + off)
             score_vector = (y - p)[:, np.newaxis] * X
             score = np.sum(score_vector, axis=0)
 
@@ -265,7 +298,9 @@ class LogisticRegression(ClassifierMixin, BaseEstimator):
         self.lower_bound = self.beta - critical_value * self.standard_errors
         self.upper_bound = self.beta + critical_value * self.standard_errors
 
-    def predict_proba(self, X: MatrixLike) -> np.ndarray:
+    def predict_proba(
+        self, X: MatrixLike, offset: Optional[VectorLike] = None
+    ) -> np.ndarray:
         """
         Predict the class probabilities for the input data X.
         """
@@ -278,24 +313,31 @@ class LogisticRegression(ClassifierMixin, BaseEstimator):
         X = np.array(X)
         if self.use_bias:
             X = np.hstack([np.ones((X.shape[0], 1)), X])
-        proba_class_1 = self.logistic_function(X @ self.beta)
+        off = self._prediction_offset(offset, X.shape[0])
+        proba_class_1 = self.logistic_function(X @ self.beta + off)
         proba_class_0 = 1 - proba_class_1
         return np.column_stack((proba_class_0, proba_class_1))
 
-    def predict(self, X: MatrixLike) -> np.ndarray:
+    def predict(self, X: MatrixLike, offset: Optional[VectorLike] = None) -> np.ndarray:
         """
         Predict the target labels for the input data X.
         """
-        predicted_proba = self.predict_proba(X)[:, 1]
+        predicted_proba = self.predict_proba(X, offset)[:, 1]
         return (predicted_proba > 0.5).astype(int)
 
-    def predict_ci(self, X: MatrixLike, method: str = "logit") -> np.ndarray:
+    def predict_ci(
+        self,
+        X: MatrixLike,
+        method: str = "logit",
+        offset: Optional[VectorLike] = None,
+    ) -> np.ndarray:
         """
         Compute confidence intervals for predicted probabilities or logits.
 
         Parameters:
             X (numpy.ndarray): Input data matrix.
             method (str): Confidence interval method, "logit" (default) or "proba".
+            offset: Known log-odds term per row; required if the model was fitted with one.
 
         Returns:
             np.ndarray: Array with lower and upper confidence intervals for predictions.
@@ -304,7 +346,7 @@ class LogisticRegression(ClassifierMixin, BaseEstimator):
         if self.use_bias:
             X = np.hstack([np.ones((X.shape[0], 1)), X])
 
-        logit = X @ self.beta
+        logit = X @ self.beta + self._prediction_offset(offset, X.shape[0])
         proba = self.logistic_function(logit)
         info = self.information_matrix["information"][-1]
         assert isinstance(info, np.ndarray)

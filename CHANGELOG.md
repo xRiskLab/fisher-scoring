@@ -1,5 +1,9 @@
 # Changelog
 
+- **v2.2.0**
+  - **New**: `LogisticRegression` and `FirthLogisticRegression` accept a known `offset` in `fit`, `predict`, `predict_proba` and `predict_ci`. A model fitted with an offset requires one for prediction. Fits without an offset are unchanged.
+  - **Validated**: `LogisticRegression` estimates and standard errors with an offset match statsmodels `GLM`; Firth estimates match direct maximization of the penalized likelihood.
+
 - **v2.1.0**
   - **New**: Added `FirthLogisticRegression`: bias-reduced logistic regression with the Jeffreys penalty, which stays finite under complete or quasi-complete separation. Estimates, standard errors and the penalized log-likelihood match Stata (`tests/data/stata_firth.do`).
   - **New**: Added `OrdinalLogisticRegression`: proportional-odds regression for ordered categories, with expected or empirical information and `parallel_slopes_test()` to check the proportional-odds assumption. Estimates, standard errors and the test match Stata's `ologit` and `suest` (`tests/data/stata_ologit.do`).

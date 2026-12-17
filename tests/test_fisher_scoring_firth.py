@@ -129,3 +129,70 @@ def test_invalid_data_and_nonconvergence():
         model = FirthLogisticRegression(max_iter=1).fit([[0], [1], [2]], [0, 0, 1])
     assert not model.converged_
     assert model.n_iter_ == 1
+
+
+@pytest.mark.parametrize("information", ["expected", "empirical"])
+def test_offset_matches_direct_optimization(information):
+    """The fit with an offset maximizes the penalized likelihood directly."""
+    rng = np.random.default_rng(3)
+    X = rng.normal(size=(60, 2))
+    offset = rng.normal(size=60)
+    y = (rng.random(60) < expit(offset + X @ [0.8, -0.5])).astype(int)
+    design = np.column_stack((np.ones(60), X))
+
+    def objective(beta):
+        eta = design @ beta + offset
+        w = expit(eta) * expit(-eta)
+        penalty = 0.5 * np.linalg.slogdet((design.T * w) @ design)[1]
+        return -(y @ eta - np.logaddexp(0, eta).sum() + penalty)
+
+    expected = minimize(objective, np.zeros(3), options={"gtol": 1e-9}).x
+    model = FirthLogisticRegression(information=information).fit(X, y, offset=offset)
+    assert_allclose(model.beta, expected, atol=1e-5)
+    assert_allclose(
+        model.predict_proba(X, offset=offset)[:, 1],
+        expit(design @ model.beta + offset),
+    )
+    ci = model.predict_ci(X, offset=offset)
+    p = model.predict_proba(X, offset=offset)[:, 1]
+    assert ((ci[:, 0] < p) & (p < ci[:, 1])).all()
+
+
+def test_stagewise_fit_with_fitted_offset():
+    """Stages with the previous fit as offset reproduce the nested fit, separated or not."""
+    first = np.repeat([0, 0, 1, 1], [12, 30, 20, 9])
+    second = np.repeat([0, 1, 0, 1], [12, 30, 20, 9])
+    y = np.concatenate(
+        [
+            np.r_[np.ones(s), np.zeros(n - s)]
+            for s, n in ((0, 12), (6, 30), (8, 20), (9, 9))
+        ]
+    )
+    stage1 = first.reshape(-1, 1)
+    stage2 = np.column_stack((first, second, first * second))
+    one = FirthLogisticRegression().fit(stage1, y)
+    offset = one.intercept_[0] + stage1 @ one.coef_[0]
+    two = FirthLogisticRegression().fit(stage2, y, offset=offset)
+    nested = FirthLogisticRegression().fit(stage2, y)
+    assert_allclose(
+        two.predict_proba(stage2, offset=offset),
+        nested.predict_proba(stage2),
+        atol=1e-9,
+    )
+    p = two.predict_proba(stage2, offset=offset)[:, 1]
+    assert_allclose(p[[0, 12, 42, 62]], [0.5 / 13, 6.5 / 31, 8.5 / 21, 9.5 / 10])
+
+
+def test_offset_validation():
+    X, y = [[0.0], [1.0], [2.0], [3.0]], [0, 1, 0, 1]
+    for offset in ([0.0, 1.0], [0.0, 1.0, np.nan, 0.0], np.zeros((4, 2))):
+        with pytest.raises(ValueError, match="offset"):
+            FirthLogisticRegression().fit(X, y, offset=offset)
+    model = FirthLogisticRegression().fit(X, y, offset=[0.1, 0.2, 0.3, 0.4])
+    for method in (model.predict, model.predict_proba, model.predict_ci):
+        with pytest.raises(ValueError, match="pass offset"):
+            method(X)
+    plain = FirthLogisticRegression().fit(X, y)
+    zero = FirthLogisticRegression().fit(X, y, offset=np.zeros((4, 1)))
+    assert_allclose(plain.beta, zero.beta)
+    assert_allclose(plain.predict_proba(X), zero.predict_proba(X, offset=np.zeros(4)))
