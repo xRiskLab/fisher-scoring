@@ -242,6 +242,49 @@ def test_firth_leverage_matches_explicit_hat_matrix():
     assert_allclose(score_got, score_ref, rtol=1e-12, atol=1e-12)
 
 
+def test_firth_state_no_overflow_under_extreme_weights():
+    """Firth _state pre-scales by sqrt(weights) to avoid projected**2 overflow / 0*inf NaN."""
+    rng = np.random.default_rng(123)
+    design = np.column_stack([np.ones(10), rng.normal(scale=3.0, size=(10, 3))])
+    y = rng.integers(0, 2, size=10).astype(float)
+    off = np.array([709.0] * 5 + [800.0] * 5)
+
+    with np.errstate(over="raise", invalid="raise"):
+        obj, ll, p, info, score = FirthLogisticRegression._state(
+            design, y, np.zeros(4), offset=off
+        )
+
+    assert np.isfinite(obj)
+    assert np.isfinite(ll)
+    assert np.all(np.isfinite(score))
+    # Verify exact match against direct Cholesky triangular solve on weighted design
+    w = expit(off) * expit(-off)
+    chol = np.linalg.cholesky(info)
+    proj_ref = np.linalg.solve(chol, (design * np.sqrt(w)[:, None]).T)
+    lev_ref = np.sum(proj_ref**2, axis=0)
+    score_ref = design.T @ (y - p + lev_ref * (0.5 - p))
+    assert_allclose(score, score_ref, rtol=1e-12, atol=1e-12)
+
+
+def test_logistic_and_robust_preserve_classes_dtype():
+    """Integer targets preserve integer dtype on classes_ for Logistic and Robust models."""
+    rng = np.random.default_rng(124)
+    X = rng.normal(size=(80, 3))
+    y_int = rng.integers(0, 2, size=80)
+
+    log_model = LogisticRegression().fit(X, y_int)
+    rob_model = RobustLogisticRegression().fit(X, y_int)
+
+    assert log_model.classes_.dtype == y_int.dtype
+    assert rob_model.classes_.dtype == y_int.dtype
+    np.testing.assert_array_equal(
+        log_model.classes_, np.array([0, 1], dtype=y_int.dtype)
+    )
+    np.testing.assert_array_equal(
+        rob_model.classes_, np.array([0, 1], dtype=y_int.dtype)
+    )
+
+
 def test_multinomial_predict_ci_matches_full_gradient_delta_method():
     """Block-precomputed Multinomial predict_ci matches explicit (N, Kp) gradient quadratic forms."""
     from scipy.stats import norm

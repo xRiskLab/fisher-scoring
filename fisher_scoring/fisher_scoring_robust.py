@@ -213,7 +213,8 @@ class RobustLogisticRegression(ClassifierMixin, BaseEstimator):
         self.feature_names = X.columns.tolist() if isinstance(X, pd.DataFrame) else None
 
         X = np.asarray(X, dtype=np.float64)
-        y = np.asarray(y, dtype=np.float64).reshape(-1)
+        y_raw = np.asarray(y).reshape(-1)
+        y = np.asarray(y_raw, dtype=np.float64)
 
         # Reset fitted state so that refitting does not accumulate history
         self.information_matrix = {"iteration": [], "information": []}
@@ -223,7 +224,7 @@ class RobustLogisticRegression(ClassifierMixin, BaseEstimator):
         # Store for statistics computation
         self.fitted_X = X.copy()
 
-        self.classes_ = np.unique(y)
+        self.classes_ = np.unique(y_raw)
 
         # Initialize bias term if use_bias is True
         if self.use_bias:

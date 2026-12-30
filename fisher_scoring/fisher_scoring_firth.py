@@ -100,8 +100,9 @@ class FirthLogisticRegression(LogisticRegression):
                 np.full(X.shape[1], np.nan),
                 None,
             )
-        projected = X @ np.ascontiguousarray(chol_inv.T)
-        leverage = np.einsum("ij,ij->i", projected, projected) * weights
+        weighted_design = X * np.sqrt(weights)[:, None]
+        projected = weighted_design @ np.ascontiguousarray(chol_inv.T)
+        leverage = np.einsum("ij,ij->i", projected, projected)
         score = X.T @ (y - p + leverage * (0.5 - p))
         return objective, log_likelihood, p, information, score, chol_inv
 
