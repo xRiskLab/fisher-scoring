@@ -62,6 +62,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 from scipy.optimize import minimize
+from scipy.special import expit
 from sklearn.base import BaseEstimator, ClassifierMixin
 from sklearn.exceptions import NotFittedError
 
@@ -417,13 +418,7 @@ class DivergenceClassifier(ClassifierMixin, BaseEstimator):
         scores = self.score_samples(X)
         # Higher score → more likely Bad (class 1), matching logistic regression
         # P(Bad) = sigmoid(score), P(Good) = 1 - P(Bad)
-        # Numerically stable sigmoid to avoid overflow in exp()
-        p_bad = np.where(
-            scores >= 0,
-            1 / (1 + np.exp(-scores)),
-            np.exp(scores) / (1 + np.exp(scores)),
-        )
-        p_bad = np.clip(p_bad, 1e-10, 1 - 1e-10)
+        p_bad = np.clip(expit(scores), 1e-10, 1 - 1e-10)
         return np.column_stack((1 - p_bad, p_bad))
 
     def predict(self, X: MatrixLike) -> np.ndarray:

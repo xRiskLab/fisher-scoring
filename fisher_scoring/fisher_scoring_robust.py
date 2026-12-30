@@ -51,7 +51,7 @@ import pandas as pd
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
-from scipy.special import xlogy
+from scipy.special import expit, xlogy
 from scipy.stats import norm
 from sklearn.base import BaseEstimator, ClassifierMixin
 from sklearn.exceptions import NotFittedError
@@ -136,8 +136,7 @@ class RobustLogisticRegression(ClassifierMixin, BaseEstimator):
         in exp() for large positive or negative z values.
         """
         z = np.asarray(z, dtype=np.float64)
-        p = np.where(z >= 0, 1 / (1 + np.exp(-z)), np.exp(z) / (1 + np.exp(z)))
-        return np.asarray(np.clip(p, 1e-10, 1 - 1e-10))
+        return np.asarray(np.clip(expit(z), 1e-10, 1 - 1e-10))
 
     @staticmethod
     def compute_loss(
@@ -213,8 +212,8 @@ class RobustLogisticRegression(ClassifierMixin, BaseEstimator):
         """Fit the robust logistic regression model using weighted Fisher scoring."""
         self.feature_names = X.columns.tolist() if isinstance(X, pd.DataFrame) else None
 
-        X = np.array(X)
-        y = np.array(y).reshape(-1)
+        X = np.asarray(X, dtype=np.float64)
+        y = np.asarray(y, dtype=np.float64).reshape(-1)
 
         # Reset fitted state so that refitting does not accumulate history
         self.information_matrix = {"iteration": [], "information": []}
@@ -244,20 +243,19 @@ class RobustLogisticRegression(ClassifierMixin, BaseEstimator):
             # Store current weights for later use
             self.weights = robust_weights
 
-            # Weighted diagonal matrix for Fisher information
-            W_diag = robust_weights * p * (1 - p)
-
             # Score vector (gradient)
-            score = X.T @ (robust_weights * (y - p))
+            weighted_residuals = robust_weights * (y - p)
+            score = X.T @ weighted_residuals
 
             if self.information == "expected":
                 # Expected Fisher Information matrix (weighted)
+                W_diag = robust_weights * p * (1 - p)
                 information_matrix = X.T @ (W_diag[:, np.newaxis] * X)
             elif self.information == "empirical":
                 # Empirical Fisher Information matrix (weighted)
-                weighted_residuals = robust_weights * (y - p)
-                weighted_score_vectors = weighted_residuals[:, np.newaxis] * X
-                information_matrix = weighted_score_vectors.T @ weighted_score_vectors
+                information_matrix = X.T @ (
+                    (weighted_residuals * weighted_residuals)[:, np.newaxis] * X
+                )
             else:
                 raise ValueError(
                     f"Unknown Fisher Information type: {self.information}. Use 'expected' or 'empirical'."
@@ -315,10 +313,9 @@ class RobustLogisticRegression(ClassifierMixin, BaseEstimator):
         p = self.logistic_function(X @ self.beta)
         w = self._compute_robust_weights(X, y, p)
         self.weights = w
-        scores = (w * (y - p))[:, np.newaxis] * X
-        empirical = np.asarray(scores.T @ scores)
         if self.information == "empirical":
-            return empirical
+            weighted_residuals = w * (y - p)
+            return np.asarray((X.T * (weighted_residuals * weighted_residuals)) @ X)
         curvature = w * p * (1 - p) - w * (1 - w) * (y - p) ** 2
         observed = np.asarray((X.T * curvature) @ X)
         if np.linalg.eigvalsh(observed)[0] <= 0:
@@ -328,7 +325,8 @@ class RobustLogisticRegression(ClassifierMixin, BaseEstimator):
                 "empirical information instead.",
                 stacklevel=4,
             )
-            return empirical
+            weighted_residuals = w * (y - p)
+            return np.asarray((X.T * (weighted_residuals * weighted_residuals)) @ X)
         return observed
 
     def compute_statistics(self) -> None:
@@ -391,31 +389,31 @@ class RobustLogisticRegression(ClassifierMixin, BaseEstimator):
                 "Model must be fitted before computing confidence intervals."
             )
 
-        X = np.array(X)
+        if method not in ("logit", "proba"):
+            raise ValueError(f"Unknown method: {method}. Use 'logit' or 'proba'.")
+
+        X = np.asarray(X, dtype=np.float64)
         if self.use_bias:
             X = np.hstack([np.ones((X.shape[0], 1)), X])
 
         logit = X @ self.beta
-        proba = self.logistic_function(logit)
         cov_matrix = self.covariance_
         assert cov_matrix is not None
         z_crit = norm.ppf(1 - self.significance / 2)
 
+        var_logit = np.einsum("ij,ij->i", X @ cov_matrix, X)
+        std_errors = np.sqrt(np.maximum(var_logit, 0.0))
+
         if method == "logit":
             # Linear logit confidence intervals
-            std_errors = np.array(
-                [np.sqrt(np.dot(np.dot(x, cov_matrix), x)) for x in X]
-            )
             lower_proba = self.logistic_function(logit - z_crit * std_errors)
             upper_proba = self.logistic_function(logit + z_crit * std_errors)
-        elif method == "proba":
-            # Probability confidence intervals using delta method
-            gradients = (proba * (1 - proba))[:, None] * X
-            std_errors = np.sqrt(np.sum(gradients @ cov_matrix * gradients, axis=1))
-            lower_proba = np.clip(proba - z_crit * std_errors, 0, 1)
-            upper_proba = np.clip(proba + z_crit * std_errors, 0, 1)
         else:
-            raise ValueError(f"Unknown method: {method}. Use 'logit' or 'proba'.")
+            # Probability confidence intervals using delta method
+            proba = self.logistic_function(logit)
+            proba_se = proba * (1 - proba) * std_errors
+            lower_proba = np.clip(proba - z_crit * proba_se, 0, 1)
+            upper_proba = np.clip(proba + z_crit * proba_se, 0, 1)
 
         return np.vstack((lower_proba, upper_proba)).T
 

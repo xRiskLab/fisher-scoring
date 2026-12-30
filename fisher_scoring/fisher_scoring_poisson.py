@@ -49,6 +49,7 @@ def _damped_update(
     weights: np.ndarray,
     step: np.ndarray,
     max_halvings: int = 40,
+    current: Optional[float] = None,
 ) -> np.ndarray:
     """
     Take the Fisher scoring step, halving it while it lowers the log-likelihood.
@@ -56,7 +57,8 @@ def _damped_update(
     A full step can overshoot, and exp(eta) then overflows or the iterations
     oscillate. The tolerance keeps rounding error from rejecting the last steps.
     """
-    current = log_likelihood(weights)
+    if current is None:
+        current = log_likelihood(weights)
     target = current - 1e-10 * (1 + abs(current))
     for _ in range(max_halvings):
         if log_likelihood(weights + step) >= target:
@@ -168,24 +170,23 @@ class PoissonRegression:
             mu = np.exp(eta)  # Mean prediction (inverse link)
 
             # Poisson score vector
-            score = X.T @ (y - mu)
+            residuals = y - mu
+            score = X.T @ residuals
 
             # Poisson information matrix
             if self.information == "expected":
                 # Expected Fisher Information matrix
-                W = np.diag(mu)  # Diagonal weight matrix
-                information = X.T @ W @ X
+                information = (X.T * mu) @ X
             elif self.information == "empirical":
                 # Empirical Fisher Information matrix
-                residuals = y - mu
-                score_vectors = residuals[:, np.newaxis] * X
-                information = score_vectors.T @ score_vectors
+                information = (X.T * (residuals * residuals)) @ X
             else:
                 raise ValueError(
                     f"Unknown Fisher Information type: {self.information}. Use 'expected' or 'empirical'."
                 )
 
-            self.loss_history.append(objective(self.weights))
+            current_loss = float(np.sum(y * eta - mu))
+            self.loss_history.append(current_loss)
             self.information_matrix["iteration"].append(iteration)
             self.information_matrix["information"].append(information)
 
@@ -193,7 +194,9 @@ class PoissonRegression:
 
             # Update weights using Fisher scoring method
             step = self.invert_matrix(information) @ score
-            beta_new = _damped_update(objective, self.weights, step)
+            beta_new = _damped_update(
+                objective, self.weights, step, current=current_loss
+            )
 
             # Check for convergence
             if np.linalg.norm(beta_new - self.weights) < self.epsilon:
@@ -218,8 +221,7 @@ class PoissonRegression:
         X = np.hstack([np.ones((x.shape[0], 1)), x]) if self.use_bias else x
         eta = X @ self.weights + self.offset_
         mu = np.exp(eta)
-        W = np.diag(mu)
-        information = X.T @ W @ X
+        information = (X.T * mu) @ X
         return np.asarray(np.sqrt(np.diag(self.invert_matrix(information))))
 
     def predict(self, x: MatrixLike, offset: Optional[VectorLike] = None) -> np.ndarray:
@@ -258,8 +260,7 @@ class PoissonRegression:
         # Compute information matrix
         eta = self.fitted_X @ self.weights + self.offset_
         mu = np.exp(eta)
-        W = np.diag(mu)
-        information_matrix = self.fitted_X.T @ W @ self.fitted_X
+        information_matrix = (self.fitted_X.T * mu) @ self.fitted_X
 
         # Compute standard errors
         information_matrix_inv = self.invert_matrix(information_matrix)
@@ -493,7 +494,9 @@ class NegativeBinomialRegression:
             # Negative Binomial score vector. The log link is not canonical, so the
             # residual carries the weight mu / Var(Y) = 1 / (1 + alpha * mu).
             # Without it the root is the Poisson estimate.
-            weighted_residuals = (y - mu) / (1 + self.alpha * mu)
+            amu = self.alpha * mu
+            denom = 1 + amu
+            weighted_residuals = (y - mu) / denom
             score = X.T @ weighted_residuals
 
             # Negative Binomial information matrix
@@ -501,18 +504,19 @@ class NegativeBinomialRegression:
                 # Expected Fisher Information matrix
                 # For NB: Var(Y) = μ + α*μ² = μ(1 + α*μ) and dμ/dη = μ, so the
                 # weight is μ² / Var(Y) = μ / (1 + α*μ)
-                W = np.diag(mu / (1 + self.alpha * mu))
-                information = X.T @ W @ X
+                information = (X.T * (mu / denom)) @ X
             elif self.information == "empirical":
                 # Empirical Fisher Information matrix
-                score_vectors = weighted_residuals[:, np.newaxis] * X
-                information = score_vectors.T @ score_vectors
+                information = (X.T * (weighted_residuals * weighted_residuals)) @ X
             else:
                 raise ValueError(
                     f"Unknown Fisher Information type: {self.information}. Use 'expected' or 'empirical'."
                 )
 
-            self.loss_history.append(objective(self.weights))
+            log1p_amu = np.log1p(amu)
+            penalty = log1p_amu / self.alpha if self.alpha > 0 else mu
+            current_loss = float(np.sum(y * (eta - log1p_amu) - penalty))
+            self.loss_history.append(current_loss)
             self.information_matrix["iteration"].append(iteration)
             self.information_matrix["information"].append(information)
 
@@ -520,7 +524,9 @@ class NegativeBinomialRegression:
 
             # Update weights using Fisher scoring method
             step = self.invert_matrix(information) @ score
-            beta_new = _damped_update(objective, self.weights, step)
+            beta_new = _damped_update(
+                objective, self.weights, step, current=current_loss
+            )
 
             # Check for convergence
             if np.linalg.norm(beta_new - self.weights) < self.epsilon:
@@ -547,8 +553,7 @@ class NegativeBinomialRegression:
         mu = np.exp(eta)
         variance = mu * (1 + self.alpha * mu)
         W_diag = 1 / (self.phi * variance * (1 / mu) ** 2)
-        W = np.diag(W_diag)
-        XtWX = X.T @ W @ X
+        XtWX = (X.T * W_diag) @ X
         return np.asarray(np.sqrt(np.diag(self.invert_matrix(XtWX))))
 
     def predict(self, x: MatrixLike, offset: Optional[VectorLike] = None) -> np.ndarray:
@@ -588,8 +593,7 @@ class NegativeBinomialRegression:
         mu = np.exp(eta)
         variance = mu * (1 + self.alpha * mu)
         W_diag = 1 / (self.phi * variance * (1 / mu) ** 2)
-        W = np.diag(W_diag)
-        information_matrix = self.fitted_X.T @ W @ self.fitted_X
+        information_matrix = (self.fitted_X.T * W_diag) @ self.fitted_X
 
         # Compute standard errors
         information_matrix_inv = self.invert_matrix(information_matrix)

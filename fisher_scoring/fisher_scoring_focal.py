@@ -52,7 +52,7 @@ import pandas as pd
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
-from scipy.special import xlogy
+from scipy.special import expit, xlogy
 from scipy.stats import norm
 from sklearn.base import BaseEstimator, ClassifierMixin
 from sklearn.exceptions import NotFittedError
@@ -123,8 +123,7 @@ class FocalLossRegression(ClassifierMixin, BaseEstimator):
         in exp() for large positive or negative z values.
         """
         z = np.asarray(z, dtype=np.float64)
-        p = np.where(z >= 0, 1 / (1 + np.exp(-z)), np.exp(z) / (1 + np.exp(z)))
-        return np.asarray(np.clip(p, 1e-10, 1 - 1e-10))
+        return np.asarray(np.clip(expit(z), 1e-10, 1 - 1e-10))
 
     @staticmethod
     def safe_log(x: np.ndarray, minval: float = 1e-5) -> np.ndarray:
@@ -150,26 +149,42 @@ class FocalLossRegression(ClassifierMixin, BaseEstimator):
         """
         return np.asarray((1 - pt) ** gamma * (1 - pt - gamma * pt * np.log(pt)))
 
+    def _score_and_curvature(
+        self, y: np.ndarray, p: np.ndarray
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Per-observation score weights and negative curvature of the focal objective.
+        """
+        g = self.gamma
+        pt = np.clip(np.where(y == 1, p, 1 - p), 1e-10, 1 - 1e-10)
+        sign = np.where(y == 1, 1.0, -1.0)
+        one_minus_pt = 1 - pt
+        focal_weight = one_minus_pt**g
+        log_pt = np.log(pt)
+        score_weights = sign * focal_weight * (one_minus_pt - g * pt * log_pt)
+        curvature = (
+            pt
+            * focal_weight
+            * (one_minus_pt * (2 * g + 1 + g * log_pt) - g**2 * pt * log_pt)
+        )
+        return np.asarray(score_weights), np.asarray(curvature)
+
     def _derivatives(
         self, X: np.ndarray, y: np.ndarray, p: np.ndarray
     ) -> Tuple[np.ndarray, np.ndarray]:
         """
         Per-observation scores and the negative Hessian of the focal objective.
         """
-        g = self.gamma
-        pt = np.clip(np.where(y == 1, p, 1 - p), 1e-10, 1 - 1e-10)
-        sign = np.where(y == 1, 1.0, -1.0)
-        scores = (sign * self._score_factor(pt, g))[:, np.newaxis] * X
-        log_pt = np.log(pt)
-        curvature = (
-            pt
-            * (1 - pt) ** g
-            * ((1 - pt) * (2 * g + 1 + g * log_pt) - g**2 * pt * log_pt)
-        )
+        score_weights, curvature = self._score_and_curvature(y, p)
+        scores = score_weights[:, np.newaxis] * X
         return np.asarray(scores), np.asarray((X.T * curvature) @ X)
 
     def _step_matrix(
-        self, X: np.ndarray, p: np.ndarray, scores: np.ndarray, hessian: np.ndarray
+        self,
+        X: np.ndarray,
+        p: np.ndarray,
+        score_weights: np.ndarray,
+        hessian: np.ndarray,
     ) -> np.ndarray:
         """
         Negative Hessian if positive definite, else an outer product of scores.
@@ -177,7 +192,7 @@ class FocalLossRegression(ClassifierMixin, BaseEstimator):
         if np.linalg.eigvalsh(hessian)[0] > 1e-9 * np.trace(hessian) / len(hessian):
             return hessian
         if self.information == "empirical":
-            return np.asarray(scores.T @ scores)
+            return np.asarray((X.T * (score_weights * score_weights)) @ X)
         expected = (
             p * self._score_factor(p, self.gamma) ** 2
             + (1 - p) * self._score_factor(1 - p, self.gamma) ** 2
@@ -236,8 +251,8 @@ class FocalLossRegression(ClassifierMixin, BaseEstimator):
 
         self.feature_names = X.columns.tolist() if isinstance(X, pd.DataFrame) else None
 
-        X = np.array(X)
-        y = np.array(y).reshape(-1)
+        X = np.asarray(X, dtype=np.float64)
+        y = np.asarray(y, dtype=np.float64).reshape(-1)
 
         # Initialize bias term if use_bias is True
         if self.use_bias:
@@ -258,8 +273,9 @@ class FocalLossRegression(ClassifierMixin, BaseEstimator):
         loss = self.compute_loss(y, p)
 
         for iteration in range(self.max_iter):
-            scores, hessian = self._derivatives(X, y, p)
-            step_matrix = self._step_matrix(X, p, scores, hessian)
+            score_weights, curvature = self._score_and_curvature(y, p)
+            hessian = np.asarray((X.T * curvature) @ X)
+            step_matrix = self._step_matrix(X, p, score_weights, hessian)
 
             self.iteration_list.append(iteration)
             self.information_list.append(step_matrix)
@@ -274,7 +290,7 @@ class FocalLossRegression(ClassifierMixin, BaseEstimator):
                 )
 
             # Take the step, halving it while it lowers the objective
-            step = self.invert_matrix(step_matrix) @ scores.sum(axis=0)
+            step = self.invert_matrix(step_matrix) @ (X.T @ score_weights)
             target = loss - 1e-10 * (1 + abs(loss))
             for _ in range(40):
                 p = self.logistic_function(X @ (self.beta + step))
@@ -294,9 +310,11 @@ class FocalLossRegression(ClassifierMixin, BaseEstimator):
             print("Maximum iterations reached without convergence.")
 
         # Sandwich covariance at the returned coefficients
-        scores, hessian = self._derivatives(X, y, p)
+        score_weights, curvature = self._score_and_curvature(y, p)
+        hessian = np.asarray((X.T * curvature) @ X)
         bread = self.invert_matrix(hessian)
-        self.covariance_ = np.asarray(bread @ (scores.T @ scores) @ bread)
+        meat = (X.T * (score_weights * score_weights)) @ X
+        self.covariance_ = np.asarray(bread @ meat @ bread)
 
         self.compute_statistics()
         self.is_fitted_ = True
@@ -354,30 +372,30 @@ class FocalLossRegression(ClassifierMixin, BaseEstimator):
         Returns:
             np.ndarray: Array with lower and upper confidence intervals for predictions.
         """
+        if method not in ("logit", "proba"):
+            raise ValueError(f"Unknown method: {method}. Use 'logit' or 'proba'.")
+
         X = np.asarray(X, dtype=np.float64)
         if self.use_bias:
             X = np.hstack([np.ones((X.shape[0], 1)), X])
 
         logit = X @ self.beta
-        proba = self.logistic_function(logit)
         cov_matrix = self.covariance_
         assert cov_matrix is not None
         z_crit = norm.ppf(1 - self.significance / 2)  # Critical value for CI
 
+        var_logit = np.einsum("ij,ij->i", X @ cov_matrix, X)
+        std_errors = np.sqrt(np.maximum(var_logit, 0.0))
+
         if method == "logit":
             # Gradient for linear logit confidence intervals
-            std_errors = np.array(
-                [np.sqrt(np.dot(np.dot(g, cov_matrix), g)) for g in X]
-            )
             lower_proba = self.logistic_function(logit - z_crit * std_errors)
             upper_proba = self.logistic_function(logit + z_crit * std_errors)
-        elif method == "proba":  # Probability confidence intervals
-            gradients = (proba * (1 - proba))[:, None] * X  # Element-wise gradient
-            std_errors = np.sqrt(np.sum(gradients @ cov_matrix * gradients, axis=1))
-            lower_proba = np.clip(proba - z_crit * std_errors, 0, 1)
-            upper_proba = np.clip(proba + z_crit * std_errors, 0, 1)
-        else:
-            raise ValueError(f"Unknown method: {method}. Use 'logit' or 'proba'.")
+        else:  # Probability confidence intervals
+            proba = self.logistic_function(logit)
+            proba_se = proba * (1 - proba) * std_errors
+            lower_proba = np.clip(proba - z_crit * proba_se, 0, 1)
+            upper_proba = np.clip(proba + z_crit * proba_se, 0, 1)
 
         return np.vstack((lower_proba, upper_proba)).T
 
