@@ -196,11 +196,16 @@ class MultinomialLogisticRegression(ClassifierMixin, BaseEstimator):
         c = np.trace(information_matrix) / n_params
         if not np.isfinite(c) or c <= 0:
             c = 1.0
-        augmented = information_matrix + c * np.kron(
-            np.ones((n_classes, n_classes)), np.eye(n_features)
-        )
-        projector = self._centering_projector(n_features, n_classes)
-        return np.asarray(projector @ self.invert_matrix(augmented) @ projector)
+        augmented = information_matrix.copy()
+        diag = np.arange(n_features)
+        augmented.reshape(n_classes, n_features, n_classes, n_features)[
+            :, diag, :, diag
+        ] += c
+        inv_aug = self.invert_matrix(augmented)
+        blocks = inv_aug.reshape(n_classes, n_features, n_classes, n_features)
+        blocks = blocks - blocks.mean(axis=0, keepdims=True)
+        blocks = blocks - blocks.mean(axis=2, keepdims=True)
+        return np.asarray(blocks.reshape(n_params, n_params))
 
     def fit(
         self,
@@ -420,6 +425,9 @@ class MultinomialLogisticRegression(ClassifierMixin, BaseEstimator):
                 "before using this estimator."
             )
 
+        if method not in ("logit", "proba"):
+            raise ValueError(f"Unknown method: {method}. Use 'logit' or 'proba'.")
+
         X = np.asarray(X, dtype=np.float64)
         if self.use_bias:
             X = np.hstack([np.ones((X.shape[0], 1)), X])
@@ -427,20 +435,17 @@ class MultinomialLogisticRegression(ClassifierMixin, BaseEstimator):
         assert self.beta is not None and self.covariance_ is not None
         n_features, n_classes = self.beta.shape
         logits = X @ self.beta
-        probabilities = self.softmax_function(logits)
         z_crit = norm.ppf(1 - self.significance / 2)  # Critical value for CI
 
         ci_results = {}
-        for class_idx in range(n_classes):
-            block = slice(class_idx * n_features, (class_idx + 1) * n_features)
-            probabilities_k = probabilities[:, class_idx]
-
-            if method == "logit":
+        if method == "logit":
+            for class_idx in range(n_classes):
+                block = slice(class_idx * n_features, (class_idx + 1) * n_features)
                 # Interval for the class logit x' beta_k, mapped through the softmax
                 # with the other logits held at their estimates.
                 cov_k = self.covariance_[block, block]
                 std_errors = np.sqrt(
-                    np.clip(np.einsum("ij,jk,ik->i", X, cov_k, X), 0.0, None)
+                    np.clip(np.einsum("ij,ij->i", X @ cov_k, X), 0.0, None)
                 )
                 lower_logits = logits.copy()
                 upper_logits = logits.copy()
@@ -448,28 +453,31 @@ class MultinomialLogisticRegression(ClassifierMixin, BaseEstimator):
                 upper_logits[:, class_idx] += z_crit * std_errors
                 lower_ci = self.softmax_function(lower_logits)[:, class_idx]
                 upper_ci = self.softmax_function(upper_logits)[:, class_idx]
-            elif method == "proba":
+                ci_results[class_idx] = np.vstack((lower_ci, upper_ci)).T
+        else:
+            probabilities = self.softmax_function(logits)
+            # Precompute q_{i, l, m} = x_i' Sigma_{l, m} x_i once across all classes
+            cov_blocks = self.covariance_.reshape(
+                n_classes, n_features, n_classes, n_features
+            )
+            quad_forms = np.empty((X.shape[0], n_classes, n_classes), dtype=np.float64)
+            for l_idx in range(n_classes):
+                for m_idx in range(l_idx, n_classes):
+                    q_lm = np.einsum("ij,ij->i", X @ cov_blocks[l_idx, :, m_idx, :], X)
+                    quad_forms[:, l_idx, m_idx] = q_lm
+                    if m_idx != l_idx:
+                        quad_forms[:, m_idx, l_idx] = q_lm
+
+            for class_idx in range(n_classes):
+                probabilities_k = probabilities[:, class_idx]
                 # Delta method: d p_k / d beta_l = p_k (1[k = l] - p_l) x
                 weights = -probabilities_k[:, None] * probabilities
                 weights[:, class_idx] += probabilities_k
-                gradients = (weights[:, :, None] * X[:, None, :]).reshape(
-                    X.shape[0], -1
-                )
-                std_errors = np.sqrt(
-                    np.clip(
-                        np.einsum(
-                            "ij,jk,ik->i", gradients, self.covariance_, gradients
-                        ),
-                        0.0,
-                        None,
-                    )
-                )
+                variances = np.einsum("il,ilm,im->i", weights, quad_forms, weights)
+                std_errors = np.sqrt(np.clip(variances, 0.0, None))
                 lower_ci = np.clip(probabilities_k - z_crit * std_errors, 0, 1)
                 upper_ci = np.clip(probabilities_k + z_crit * std_errors, 0, 1)
-            else:
-                raise ValueError(f"Unknown method: {method}. Use 'logit' or 'proba'.")
-
-            ci_results[class_idx] = np.vstack((lower_ci, upper_ci)).T
+                ci_results[class_idx] = np.vstack((lower_ci, upper_ci)).T
 
         return ci_results
 

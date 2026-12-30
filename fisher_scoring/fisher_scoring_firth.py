@@ -56,6 +56,56 @@ class FirthLogisticRegression(LogisticRegression):
         return self
 
     @staticmethod
+    def _state_with_factor(
+        X: np.ndarray,
+        y: np.ndarray,
+        beta: np.ndarray,
+        offset: Union[float, np.ndarray] = 0.0,
+        min_objective: Optional[float] = None,
+    ) -> tuple[
+        float,
+        float,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        Optional[np.ndarray],
+    ]:
+        """Evaluate objective, expected information, adjusted score and inverse Cholesky."""
+        eta = X @ beta + offset
+        p = expit(eta)
+        weights = p * expit(-eta)
+        information = (X.T * weights) @ X
+        log_likelihood = float(-np.sum(np.logaddexp(0, (1 - 2 * y) * eta)))
+        try:
+            chol = np.linalg.cholesky(information)
+            objective = log_likelihood + float(np.log(np.diag(chol)).sum())
+            if min_objective is not None and (
+                not np.isfinite(objective) or objective < min_objective
+            ):
+                return (
+                    objective,
+                    log_likelihood,
+                    p,
+                    information,
+                    np.full(X.shape[1], np.nan),
+                    None,
+                )
+            chol_inv = np.linalg.inv(chol)
+        except np.linalg.LinAlgError:
+            return (
+                -np.inf,
+                log_likelihood,
+                p,
+                information,
+                np.full(X.shape[1], np.nan),
+                None,
+            )
+        projected = X @ np.ascontiguousarray(chol_inv.T)
+        leverage = np.einsum("ij,ij->i", projected, projected) * weights
+        score = X.T @ (y - p + leverage * (0.5 - p))
+        return objective, log_likelihood, p, information, score, chol_inv
+
+    @staticmethod
     def _state(
         X: np.ndarray,
         y: np.ndarray,
@@ -63,20 +113,9 @@ class FirthLogisticRegression(LogisticRegression):
         offset: Union[float, np.ndarray] = 0.0,
     ) -> tuple[float, float, np.ndarray, np.ndarray, np.ndarray]:
         """Evaluate the objective, expected information and adjusted score."""
-        eta = X @ beta + offset
-        p = expit(eta)
-        weights = expit(eta) * expit(-eta)
-        information = (X.T * weights) @ X
-        log_likelihood = float(-np.sum(np.logaddexp(0, (1 - 2 * y) * eta)))
-        try:
-            chol = np.linalg.cholesky(information)
-            weighted_design = X * np.sqrt(weights)[:, None]
-            projected = np.linalg.solve(chol, weighted_design.T)
-            leverage = np.sum(projected**2, axis=0)
-            objective = log_likelihood + float(np.log(np.diag(chol)).sum())
-        except np.linalg.LinAlgError:
-            return -np.inf, log_likelihood, p, information, np.full(X.shape[1], np.nan)
-        score = X.T @ (y - p + leverage * (0.5 - p))
+        objective, log_likelihood, p, information, score, _ = (
+            FirthLogisticRegression._state_with_factor(X, y, beta, offset)
+        )
         return objective, log_likelihood, p, information, score
 
     def fit(
@@ -116,24 +155,30 @@ class FirthLogisticRegression(LogisticRegression):
         self.information_matrix = {"iteration": [], "information": []}
         self.converged_ = False
         self.n_iter_ = 0
-        state = self._state(X, y, self.beta, off)
-        if not np.isfinite(state[0]):
+        state = self._state_with_factor(X, y, self.beta, off)
+        if not np.isfinite(state[0]) or state[5] is None:
             raise ValueError("Expected information is numerically singular.")
         self.penalized_loss_history_.append(state[0])
+        expected_step = state[5].T @ (state[5] @ state[4])
         for iteration in range(self.max_iter):
-            objective, _, p, expected, score = state
-            expected_step = np.linalg.solve(expected, score)
+            objective, _, p, expected, score, _ = state
             # Check the unhalved expected step, not a tiny line-search step.
-            if np.linalg.norm(expected_step) <= self.epsilon:
+            expected_step_norm = float(np.linalg.norm(expected_step))
+            if expected_step_norm <= self.epsilon:
                 self.converged_ = True
                 break
             scoring = expected
+            step = expected_step
             if self.information == "empirical":
                 empirical = (X.T * (y - p) ** 2) @ X
                 if np.linalg.cond(empirical) < 1e12:
                     scoring = empirical
-            step = np.linalg.solve(scoring, score)
+                    step = np.linalg.solve(scoring, score)
+            step = step.copy()
             accepted = False
+            # Allow roundoff at a stationary point, but not substantive decreases.
+            slack = 1e-14 * (1 + abs(objective))
+            min_objective = objective - slack
             for halving in range(120):
                 if halving == 60:
                     if scoring is expected:
@@ -141,21 +186,24 @@ class FirthLogisticRegression(LogisticRegression):
                     scoring = expected
                     step = expected_step.copy()
                 candidate = self.beta + step
-                candidate_state = self._state(X, y, candidate, off)
-                # Allow roundoff at a stationary point, but not substantive decreases.
-                slack = 1e-14 * (1 + abs(objective))
+                candidate_state = self._state_with_factor(
+                    X, y, candidate, off, min_objective=min_objective
+                )
                 if (
                     np.isfinite(candidate_state[0])
-                    and candidate_state[0] >= objective - slack
+                    and candidate_state[0] >= min_objective
+                    and candidate_state[5] is not None
                 ):
                     # Below objective precision, require progress in the score
                     # equation rather than accepting oscillating empirical steps.
-                    candidate_step = np.linalg.solve(
-                        candidate_state[3], candidate_state[4]
+                    cand_chol_inv = candidate_state[5]
+                    candidate_step = cand_chol_inv.T @ (
+                        cand_chol_inv @ candidate_state[4]
                     )
-                    if candidate_state[0] > objective + slack or np.linalg.norm(
-                        candidate_step
-                    ) < np.linalg.norm(expected_step):
+                    if (
+                        candidate_state[0] > objective + slack
+                        or float(np.linalg.norm(candidate_step)) < expected_step_norm
+                    ):
                         accepted = True
                         break
                 step *= 0.5
@@ -165,6 +213,7 @@ class FirthLogisticRegression(LogisticRegression):
             self.information_matrix["information"].append(scoring.copy())
             self.beta = candidate
             state = candidate_state
+            expected_step = candidate_step
             self.n_iter_ += 1
             self.beta_history.append(self.beta.copy())
             self.loss_history.append(state[1])
@@ -174,7 +223,7 @@ class FirthLogisticRegression(LogisticRegression):
                     f"Iteration: {self.n_iter_}, Penalized Log Likelihood: {state[0]:.8f}"
                 )
         self.converged_ = self.converged_ or bool(
-            np.linalg.norm(np.linalg.solve(state[3], state[4])) <= self.epsilon
+            np.linalg.norm(expected_step) <= self.epsilon
         )
         if not self.converged_:
             warnings.warn(
@@ -185,7 +234,8 @@ class FirthLogisticRegression(LogisticRegression):
         if not self.loss_history:
             self.loss_history.append(state[1])
         self.expected_information_ = state[3]
-        self.covariance_ = np.linalg.solve(state[3], np.eye(X.shape[1]))
+        assert state[5] is not None
+        self.covariance_ = state[5].T @ state[5]
         self.penalized_log_likelihood_ = state[0]
         self.log_likelihood_ = state[1]
         self.bias = float(self.beta[0]) if self.use_bias else 0.0
@@ -233,7 +283,7 @@ class FirthLogisticRegression(LogisticRegression):
         design = self._prediction_design(X)
         eta = design @ self.beta + self._prediction_offset(offset, len(design))
         se = np.sqrt(
-            np.maximum(np.sum((design @ self.covariance_) * design, axis=1), 0)
+            np.maximum(np.einsum("ij,ij->i", design @ self.covariance_, design), 0.0)
         )
         margin = norm.ppf(1 - self.significance / 2) * se
         if method == "logit":
