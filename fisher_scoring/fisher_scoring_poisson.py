@@ -67,6 +67,19 @@ def _damped_update(
     return np.asarray(weights + step)
 
 
+def _empirical_information(X: np.ndarray, residuals: np.ndarray) -> np.ndarray:
+    """
+    Empirical Fisher information sum_i (r_i x_i)(r_i x_i)' in O(N * p) memory.
+
+    Scaling X by residuals before the Gram product avoids squaring large
+    residuals (e.g. exp(eta) for eta in (355, 500]) into inf and producing
+    0.0 * inf = NaN on zero feature entries, while releasing the temporary
+    score matrix upon return.
+    """
+    scores = residuals[:, np.newaxis] * X
+    return np.asarray(scores.T @ scores)
+
+
 class PoissonRegression:
     """Poisson regression using Fisher scoring method."""
 
@@ -179,7 +192,7 @@ class PoissonRegression:
                 information = (X.T * mu) @ X
             elif self.information == "empirical":
                 # Empirical Fisher Information matrix
-                information = (X.T * (residuals * residuals)) @ X
+                information = _empirical_information(X, residuals)
             else:
                 raise ValueError(
                     f"Unknown Fisher Information type: {self.information}. Use 'expected' or 'empirical'."
@@ -507,7 +520,7 @@ class NegativeBinomialRegression:
                 information = (X.T * (mu / denom)) @ X
             elif self.information == "empirical":
                 # Empirical Fisher Information matrix
-                information = (X.T * (weighted_residuals * weighted_residuals)) @ X
+                information = _empirical_information(X, weighted_residuals)
             else:
                 raise ValueError(
                     f"Unknown Fisher Information type: {self.information}. Use 'expected' or 'empirical'."

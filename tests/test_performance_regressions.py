@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import io
 import tracemalloc
+import warnings
 from contextlib import redirect_stdout
 
 import numpy as np
@@ -31,6 +32,7 @@ from fisher_scoring.fisher_scoring_ordinal import (
     _log_likelihood,
     _scores,
 )
+from fisher_scoring.fisher_scoring_poisson import _empirical_information
 
 
 def _reference_quad_se(X: np.ndarray, cov: np.ndarray) -> np.ndarray:
@@ -108,6 +110,62 @@ def test_negative_binomial_matches_dense_diagonal_formulation(information, use_b
     assert_allclose(
         X_design.T @ ((y - mu_final) / (1 + alpha * mu_final)), 0.0, atol=1e-7
     )
+
+
+def test_poisson_and_nb_empirical_extreme_offset_no_overflow():
+    """Empirical info avoids residuals**2 -> inf and 0.0 * inf = NaN on zero feature rows."""
+    rng = np.random.default_rng(123)
+    X = np.vstack(
+        [[[0.0, 0.0]], np.tile([1.0, 0.0], (20, 1)), np.tile([0.0, 1.0], (20, 1))]
+    )
+    y = np.concatenate([[0.0], rng.poisson(10.0, 20), rng.poisson(4.0, 20)])
+    off = np.zeros(len(y))
+    off[0] = 400.0
+    exact_mle = np.array([np.log(y[1:21].mean()), np.log(y[21:].mean())])
+
+    with np.errstate(over="raise", invalid="raise"), redirect_stdout(io.StringIO()):
+        pois = PoissonRegression(
+            use_bias=False, offset=off, information="empirical"
+        ).fit(X, y)
+
+    assert pois.n_iter_ > 1
+    assert_allclose(pois.weights, exact_mle, rtol=1e-5, atol=1e-6)
+    assert all(np.all(np.isfinite(m)) for m in pois.information_matrix["information"])
+    assert np.all(np.isfinite(pois.standard_errors))
+
+    for alpha in (0.0, 1e-160):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with redirect_stdout(io.StringIO()):
+                nb = NegativeBinomialRegression(
+                    alpha=alpha, use_bias=False, offset=off, information="empirical"
+                ).fit(X, y)
+        overflow_msgs = [
+            str(w.message)
+            for w in caught
+            if "overflow encountered in multiply" in str(w.message)
+        ]
+        assert not overflow_msgs
+        assert nb.n_iter_ == pois.n_iter_
+        assert_allclose(nb.weights, exact_mle, rtol=1e-5, atol=1e-6)
+        assert all(np.all(np.isfinite(m)) for m in nb.information_matrix["information"])
+        if alpha == 0.0:
+            assert_allclose(nb.weights, pois.weights, rtol=1e-12, atol=1e-12)
+            assert_allclose(
+                nb.information_matrix["information"][-1],
+                pois.information_matrix["information"][-1],
+                rtol=1e-12,
+                atol=1e-12,
+            )
+
+    # Also verify finite r2 with large X never produces off-diagonal 0.0 * inf = NaN
+    X_large = np.array([[0.0, 1e5], [1.0, 0.0], [0.0, 1.0]])
+    r_large = np.array([-5.47e153, 1.0, 2.0])
+    with np.errstate(over="ignore"):
+        info_large = _empirical_information(X_large, r_large)
+    assert not np.isnan(info_large).any()
+    assert info_large[0, 0] == 1.0
+    assert info_large[0, 1] == 0.0 and info_large[1, 0] == 0.0
 
 
 @pytest.mark.parametrize("information", ["expected", "empirical"])
