@@ -57,6 +57,8 @@ from sklearn.exceptions import NotFittedError
 
 from ._typing import MatrixLike, VectorLike
 
+_PREDICT_CI_BLOCK_ELEMENTS = 131_072
+
 
 class MultinomialLogisticRegression(ClassifierMixin, BaseEstimator):
     """
@@ -433,51 +435,80 @@ class MultinomialLogisticRegression(ClassifierMixin, BaseEstimator):
             X = np.hstack([np.ones((X.shape[0], 1)), X])
 
         assert self.beta is not None and self.covariance_ is not None
+        n_samples = X.shape[0]
         n_features, n_classes = self.beta.shape
-        logits = X @ self.beta
         z_crit = norm.ppf(1 - self.significance / 2)  # Critical value for CI
 
-        ci_results = {}
+        ci_results: Dict[int, np.ndarray] = {
+            class_idx: np.empty((n_samples, 2), dtype=np.float64)
+            for class_idx in range(n_classes)
+        }
         if method == "logit":
-            for class_idx in range(n_classes):
-                block = slice(class_idx * n_features, (class_idx + 1) * n_features)
-                # Interval for the class logit x' beta_k, mapped through the softmax
-                # with the other logits held at their estimates.
-                cov_k = self.covariance_[block, block]
-                std_errors = np.sqrt(
-                    np.clip(np.einsum("ij,ij->i", X @ cov_k, X), 0.0, None)
-                )
-                lower_logits = logits.copy()
-                upper_logits = logits.copy()
-                lower_logits[:, class_idx] -= z_crit * std_errors
-                upper_logits[:, class_idx] += z_crit * std_errors
-                lower_ci = self.softmax_function(lower_logits)[:, class_idx]
-                upper_ci = self.softmax_function(upper_logits)[:, class_idx]
-                ci_results[class_idx] = np.vstack((lower_ci, upper_ci)).T
+            chunk_size = max(1, _PREDICT_CI_BLOCK_ELEMENTS // max(1, n_classes))
+            for start in range(0, n_samples, chunk_size):
+                end = min(start + chunk_size, n_samples)
+                X_chunk = X[start:end]
+                logits = X_chunk @ self.beta
+                shifted = logits.copy()
+                for class_idx in range(n_classes):
+                    block = slice(class_idx * n_features, (class_idx + 1) * n_features)
+                    # Interval for the class logit x' beta_k, mapped through the softmax
+                    # with the other logits held at their estimates.
+                    cov_k = self.covariance_[block, block]
+                    std_errors = np.sqrt(
+                        np.clip(
+                            np.einsum("ij,ij->i", X_chunk @ cov_k, X_chunk), 0.0, None
+                        )
+                    )
+                    delta = z_crit * std_errors
+                    base_col = logits[:, class_idx]
+                    shifted[:, class_idx] = base_col - delta
+                    ci_results[class_idx][start:end, 0] = self.softmax_function(
+                        shifted
+                    )[:, class_idx]
+                    shifted[:, class_idx] = base_col + delta
+                    ci_results[class_idx][start:end, 1] = self.softmax_function(
+                        shifted
+                    )[:, class_idx]
+                    shifted[:, class_idx] = base_col
         else:
-            probabilities = self.softmax_function(logits)
-            # Precompute q_{i, l, m} = x_i' Sigma_{l, m} x_i once across all classes
-            cov_blocks = self.covariance_.reshape(
-                n_classes, n_features, n_classes, n_features
+            # Chunk over observations so temporary (chunk, K, K) and (chunk, K, p)
+            # buffers remain bounded (~1 MiB each) even when both N and K are large.
+            chunk_size = max(
+                1,
+                _PREDICT_CI_BLOCK_ELEMENTS // (n_classes * max(n_classes, n_features)),
             )
-            quad_forms = np.empty((X.shape[0], n_classes, n_classes), dtype=np.float64)
-            for l_idx in range(n_classes):
-                for m_idx in range(l_idx, n_classes):
-                    q_lm = np.einsum("ij,ij->i", X @ cov_blocks[l_idx, :, m_idx, :], X)
-                    quad_forms[:, l_idx, m_idx] = q_lm
-                    if m_idx != l_idx:
-                        quad_forms[:, m_idx, l_idx] = q_lm
+            eye = np.eye(n_classes, dtype=np.float64)
+            for start in range(0, n_samples, chunk_size):
+                end = min(start + chunk_size, n_samples)
+                X_chunk = X[start:end]
+                m = end - start
+                p_chunk = self.softmax_function(X_chunk @ self.beta)
 
-            for class_idx in range(n_classes):
-                probabilities_k = probabilities[:, class_idx]
+                # Precompute q_{i, l, m} = x_i' Sigma_{l, m} x_i for this chunk
+                quad_forms = np.empty((m, n_classes, n_classes), dtype=np.float64)
+                for l_idx in range(n_classes):
+                    row_start = l_idx * n_features
+                    row_end = row_start + n_features
+                    cov_row = self.covariance_[row_start:row_end, row_start:]
+                    proj = (X_chunk @ cov_row).reshape(m, n_classes - l_idx, n_features)
+                    q_row = np.einsum("bkp,bp->bk", proj, X_chunk)
+                    quad_forms[:, l_idx, l_idx:] = q_row
+                    if l_idx + 1 < n_classes:
+                        quad_forms[:, l_idx + 1 :, l_idx] = q_row[:, 1:]
+
                 # Delta method: d p_k / d beta_l = p_k (1[k = l] - p_l) x
-                weights = -probabilities_k[:, None] * probabilities
-                weights[:, class_idx] += probabilities_k
-                variances = np.einsum("il,ilm,im->i", weights, quad_forms, weights)
+                weights = p_chunk[:, :, None] * (eye[None, :, :] - p_chunk[:, None, :])
+                wq = weights @ quad_forms
+                wq *= weights
+                variances = np.sum(wq, axis=2)
                 std_errors = np.sqrt(np.clip(variances, 0.0, None))
-                lower_ci = np.clip(probabilities_k - z_crit * std_errors, 0, 1)
-                upper_ci = np.clip(probabilities_k + z_crit * std_errors, 0, 1)
-                ci_results[class_idx] = np.vstack((lower_ci, upper_ci)).T
+                half_width = z_crit * std_errors
+                lower = np.clip(p_chunk - half_width, 0.0, 1.0)
+                upper = np.clip(p_chunk + half_width, 0.0, 1.0)
+                for class_idx in range(n_classes):
+                    ci_results[class_idx][start:end, 0] = lower[:, class_idx]
+                    ci_results[class_idx][start:end, 1] = upper[:, class_idx]
 
         return ci_results
 

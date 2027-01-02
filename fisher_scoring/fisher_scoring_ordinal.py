@@ -177,6 +177,9 @@ def _score_sum(
     return total
 
 
+_EXPECTED_INFO_BLOCK_ELEMENTS = 131_072
+
+
 def _expected_information(
     X: np.ndarray, theta: np.ndarray, eta: Optional[np.ndarray] = None
 ) -> np.ndarray:
@@ -186,50 +189,93 @@ def _expected_information(
     n_cutoffs = len(cutoffs)
     if eta is None:
         eta = X @ theta[:p]
-    u = cutoffs[:, None] - eta[None, :]
-    F = expit(u)
-    Fm = expit(-u)
-    f = F * Fm
 
-    weight = np.zeros(n)
-    cross = np.zeros((n, n_cutoffs))
-    info = np.zeros((p + n_cutoffs, p + n_cutoffs))
+    weight = np.zeros(n, dtype=np.float64)
+    info = np.zeros((p + n_cutoffs, p + n_cutoffs), dtype=np.float64)
 
-    # Category k = 0
-    weight += f[0] * Fm[0]
-    info[p, p] += float(np.sum(f[0] * Fm[0]))
-    cross[:, 0] -= F[0] * f[0]
+    # Stream cutoffs in bounded blocks so peak working memory stays bounded
+    # (~1 MiB per temporary array) even when both N and K are large.
+    # For each cutoff j (0 .. K - 2), only categories j (upper) and j + 1 (lower)
+    # depend on c_j. Summing their beta-cutoff cross terms cancels f_j * (F_j - 1):
+    #   p_j * d_eta_j * d_upper_j + p_{j+1} * d_eta_{j+1} * d_lower_{j+1}
+    #   = f_j * (F_j + F_{j-1} - 1) - f_j * (F_{j+1} + F_j - 1)
+    #   = -f_j * (F_{j+1} - F_{j-1}) = -f_j * (p_j + p_{j+1})
+    # (with F_{-1} = 0, F_{K-1} = 1), avoiding catastrophic cancellation.
+    block_k = max(1, min(n_cutoffs, _EXPECTED_INFO_BLOCK_ELEMENTS // max(1, n)))
 
-    # Interior categories k = 1 .. n_cutoffs - 1
-    for k in range(1, n_cutoffs):
-        diff = float(cutoffs[k - 1] - cutoffs[k])
-        e_k = float(np.exp(diff))
-        g_k = float(-np.expm1(diff))
-        fk_cum = F[k]
-        fmk = Fm[k]
-        fprev = F[k - 1]
-        fmprev = Fm[k - 1]
-        prob = fk_cum * fmprev * g_k
-        d_eta = np.where(u[k] > 0, fprev - fmk, fk_cum - fmprev)
-        d_upper = (fmk + e_k * fk_cum) / g_k
-        d_lower = -(fprev + e_k * fmprev) / g_k
-        weight += prob * d_eta * d_eta
-        cross[:, k - 1] -= prob * f[k - 1]
-        cross[:, k] -= prob * f[k]
-        info[p + k, p + k] += float(np.sum(f[k] * d_upper))
-        info[p + k - 1, p + k - 1] += float(np.sum(-f[k - 1] * d_lower))
-        off_diagonal = float(np.sum(f[k] * d_lower))
-        info[p + k, p + k - 1] += off_diagonal
-        info[p + k - 1, p + k] += off_diagonal
+    empty = np.empty(0, dtype=np.float64)
+    f_cum_prev = empty
+    fm_prev = empty
+    pdf_prev = empty
+    prob_prev = empty
 
-    # Category k = n_cutoffs
-    last = n_cutoffs - 1
-    weight += f[last] * F[last]
-    info[p + last, p + last] += float(np.sum(f[last] * F[last]))
-    cross[:, last] -= Fm[last] * f[last]
+    for b_start in range(0, n_cutoffs, block_k):
+        b_end = min(b_start + block_k, n_cutoffs)
+        b_len = b_end - b_start
+        u_blk = cutoffs[b_start:b_end, None] - eta[None, :]
+        F_blk = expit(u_blk)
+        Fm_blk = expit(-u_blk)
+        f_blk = F_blk * Fm_blk
+
+        # Row-contiguous cross_T holds finalized beta-cutoff cross rows for DGEMM
+        n_cross_rows = b_len if b_end == n_cutoffs else b_len - 1
+        cross_T: Optional[np.ndarray] = (
+            np.empty((n_cross_rows, n), dtype=np.float64) if n_cross_rows > 0 else None
+        )
+
+        for j in range(b_len):
+            k = b_start + j
+            fk_cum = F_blk[j]
+            fmk = Fm_blk[j]
+            pdf_k = f_blk[j]
+
+            if k == 0:
+                # Category k = 0: p_0 = F_0, d_eta = -Fm_0, d_upper = Fm_0
+                weight += pdf_k * fmk
+                info[p, p] += float(np.sum(pdf_k * fmk))
+                prob = fk_cum
+            else:
+                # Interior categories k = 1 .. n_cutoffs - 1
+                diff = float(cutoffs[k - 1] - cutoffs[k])
+                e_k = float(np.exp(diff))
+                g_k = float(-np.expm1(diff))
+                prob = fk_cum * fm_prev * g_k
+                d_eta = np.where(u_blk[j] > 0, f_cum_prev - fmk, fk_cum - fm_prev)
+                d_upper = (fmk + e_k * fk_cum) / g_k
+                d_lower = -(f_cum_prev + e_k * fm_prev) / g_k
+
+                weight += prob * d_eta * d_eta
+                # Combined beta-cutoff cross term for cutoff k - 1: -f_{k-1} * (p_{k-1} + p_k)
+                cross_prev = -pdf_prev * (prob_prev + prob)
+                if j == 0:
+                    info[:p, p + k - 1] = X.T @ cross_prev
+                else:
+                    assert cross_T is not None
+                    cross_T[j - 1] = cross_prev
+
+                info[p + k, p + k] += float(np.sum(pdf_k * d_upper))
+                info[p + k - 1, p + k - 1] += float(np.sum(-pdf_prev * d_lower))
+                off_diagonal = float(np.sum(pdf_k * d_lower))
+                info[p + k, p + k - 1] += off_diagonal
+                info[p + k - 1, p + k] += off_diagonal
+
+            f_cum_prev = fk_cum
+            fm_prev = fmk
+            pdf_prev = pdf_k
+            prob_prev = prob
+
+        if b_end == n_cutoffs:
+            # Category k = n_cutoffs: p_K = Fm_{last}, d_eta = F_{last}, d_lower = -F_{last}
+            last = n_cutoffs - 1
+            weight += pdf_prev * f_cum_prev
+            info[p + last, p + last] += float(np.sum(pdf_prev * f_cum_prev))
+            assert cross_T is not None
+            cross_T[b_len - 1] = -pdf_prev * (prob_prev + fm_prev)
+            info[:p, p + b_start : p + b_end] = (cross_T @ X).T
+        elif cross_T is not None:
+            info[:p, p + b_start : p + b_end - 1] = (cross_T @ X).T
 
     info[:p, :p] = (X.T * weight) @ X
-    info[:p, p:] = X.T @ cross
     info[p:, :p] = info[:p, p:].T
     return info
 
@@ -525,16 +571,18 @@ class OrdinalLogisticRegression(ClassifierMixin, BaseEstimator):
                 "X has a different number of features than the training data."
             )
         eta = design @ self.coef_[0]
-        u = self.cutoffs_[:, None] - eta[None, :]
-        F = expit(u)
-        Fm = expit(-u)
         n_cutoffs = len(self.cutoffs_)
         proba = np.empty((len(eta), n_cutoffs + 1), dtype=np.float64)
-        proba[:, 0] = F[0]
+        # Stream cutoff by cutoff so temporary memory stays O(N) instead of O(K * N)
+        u_prev = self.cutoffs_[0] - eta
+        proba[:, 0] = expit(u_prev)
+        fm_prev = expit(-u_prev)
         for k in range(1, n_cutoffs):
+            u_k = self.cutoffs_[k] - eta
             gap = float(-np.expm1(self.cutoffs_[k - 1] - self.cutoffs_[k]))
-            proba[:, k] = F[k] * Fm[k - 1] * gap
-        proba[:, n_cutoffs] = Fm[n_cutoffs - 1]
+            proba[:, k] = expit(u_k) * fm_prev * gap
+            fm_prev = expit(-u_k)
+        proba[:, n_cutoffs] = fm_prev
         return proba
 
     def predict(self, X: MatrixLike) -> np.ndarray:

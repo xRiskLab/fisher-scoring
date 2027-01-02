@@ -32,7 +32,10 @@ from fisher_scoring.fisher_scoring_ordinal import (
     _log_likelihood,
     _scores,
 )
-from fisher_scoring.fisher_scoring_poisson import _empirical_information
+from fisher_scoring.fisher_scoring_poisson import (
+    _empirical_information,
+    _starting_weights,
+)
 
 
 def _reference_quad_se(X: np.ndarray, cov: np.ndarray) -> np.ndarray:
@@ -69,10 +72,35 @@ def test_poisson_matches_dense_diagonal_formulation(information, use_bias):
     # Check score is zero at converged MLE
     assert_allclose(X_design.T @ (y - mu_final), 0.0, atol=1e-8)
 
-    # Check last recorded information matrix matches dense formulation
+    # Verify recorded information matrices at iteration 0 (exact at _starting_weights)
+    # and at convergence against dense expected or explicit per-observation empirical sums
+    w0 = _starting_weights(X_design, y, offset)
+    mu_0 = np.exp(np.clip(X_design @ w0 + offset, -500, 500))
+    expected_info_0 = X_design.T @ np.diag(mu_0) @ X_design
+    first_info = model.information_matrix["information"][0]
     last_info = model.information_matrix["information"][-1]
+    assert first_info.shape == (X_design.shape[1], X_design.shape[1])
     assert last_info.shape == (X_design.shape[1], X_design.shape[1])
-    assert_allclose(last_info, last_info.T, atol=1e-12)
+
+    if information == "expected":
+        assert_allclose(first_info, expected_info_0, rtol=1e-12, atol=1e-12)
+        assert_allclose(last_info, expected_info_dense, rtol=1e-7, atol=1e-8)
+    else:
+        scores_0 = (y - mu_0)[:, None] * X_design
+        empirical_info_0 = sum(np.outer(s, s) for s in scores_0)
+        assert_allclose(first_info, empirical_info_0, rtol=1e-12, atol=1e-12)
+        assert not np.allclose(first_info, expected_info_0, rtol=1e-2, atol=1e-2)
+
+        scores_final = (y - mu_final)[:, None] * X_design
+        empirical_info_final = sum(np.outer(s, s) for s in scores_final)
+        assert_allclose(last_info, empirical_info_final, rtol=1e-7, atol=1e-8)
+        assert not np.allclose(last_info, expected_info_dense, rtol=1e-2, atol=1e-2)
+        assert_allclose(
+            _empirical_information(X_design, y - mu_final),
+            empirical_info_final,
+            rtol=1e-12,
+            atol=1e-12,
+        )
 
 
 @pytest.mark.parametrize("information", ["expected", "empirical"])
@@ -110,6 +138,41 @@ def test_negative_binomial_matches_dense_diagonal_formulation(information, use_b
     assert_allclose(
         X_design.T @ ((y - mu_final) / (1 + alpha * mu_final)), 0.0, atol=1e-7
     )
+
+    # Verify recorded information matrices at iteration 0 (exact at _starting_weights)
+    # and at convergence against dense expected or explicit per-observation empirical sums
+    w0 = _starting_weights(X_design, y, offset, alpha)
+    mu_0 = np.exp(np.clip(X_design @ w0 + offset, -500, 500))
+    expected_info_0 = X_design.T @ np.diag(mu_0 / (1 + alpha * mu_0)) @ X_design
+    expected_info_final = (
+        X_design.T @ np.diag(mu_final / (1 + alpha * mu_final)) @ X_design
+    )
+    first_info = model.information_matrix["information"][0]
+    last_info = model.information_matrix["information"][-1]
+    assert first_info.shape == (X_design.shape[1], X_design.shape[1])
+    assert last_info.shape == (X_design.shape[1], X_design.shape[1])
+
+    if information == "expected":
+        assert_allclose(first_info, expected_info_0, rtol=1e-12, atol=1e-12)
+        assert_allclose(last_info, expected_info_final, rtol=1e-7, atol=1e-8)
+    else:
+        wr_0 = (y - mu_0) / (1 + alpha * mu_0)
+        scores_0 = wr_0[:, None] * X_design
+        empirical_info_0 = sum(np.outer(s, s) for s in scores_0)
+        assert_allclose(first_info, empirical_info_0, rtol=1e-12, atol=1e-12)
+        assert not np.allclose(first_info, expected_info_0, rtol=1e-2, atol=1e-2)
+
+        wr_final = (y - mu_final) / (1 + alpha * mu_final)
+        scores_final = wr_final[:, None] * X_design
+        empirical_info_final = sum(np.outer(s, s) for s in scores_final)
+        assert_allclose(last_info, empirical_info_final, rtol=1e-7, atol=1e-8)
+        assert not np.allclose(last_info, expected_info_final, rtol=1e-2, atol=1e-2)
+        assert_allclose(
+            _empirical_information(X_design, wr_final),
+            empirical_info_final,
+            rtol=1e-12,
+            atol=1e-12,
+        )
 
 
 def test_poisson_and_nb_empirical_extreme_offset_no_overflow():
@@ -435,6 +498,193 @@ def test_ordinal_fast_terms_match_extreme_and_tiny_gaps():
             ]
         )
         assert_allclose(model.predict_proba(X), ref_proba, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("n_classes", [2, 3, 4, 5, 8])
+def test_ordinal_expected_information_exact_parity_across_categories(
+    n_classes, monkeypatch
+):
+    """_expected_information matches explicit category-by-category sum across K >= 2."""
+    import fisher_scoring.fisher_scoring_ordinal as fso
+
+    rng = np.random.default_rng(100 + n_classes)
+    n, p = 240, 4
+    X = rng.normal(size=(n, p))
+    beta = rng.normal(scale=0.6, size=p)
+    cutoffs = np.linspace(-2.0, 2.0, n_classes - 1)
+    theta = np.concatenate([beta, cutoffs])
+    eta = X @ beta
+
+    # Direct category-by-category reference matching E[s(theta) s(theta)']
+    n_cutoffs = n_classes - 1
+    ref_weight = np.zeros(n)
+    ref_cross = np.zeros((n, n_cutoffs))
+    ref_info = np.zeros((p + n_cutoffs, p + n_cutoffs))
+    for k in range(n_classes):
+        log_p, d_eta, d_upper, d_lower = _category_terms(eta, cutoffs, np.full(n, k))
+        prob = np.exp(log_p)
+        ref_weight += prob * d_eta**2
+        if k < n_cutoffs:
+            ref_cross[:, k] += prob * d_eta * d_upper
+            ref_info[p + k, p + k] += np.sum(prob * d_upper**2)
+        if k > 0:
+            ref_cross[:, k - 1] += prob * d_eta * d_lower
+            ref_info[p + k - 1, p + k - 1] += np.sum(prob * d_lower**2)
+        if 0 < k < n_cutoffs:
+            off_diag = np.sum(prob * d_upper * d_lower)
+            ref_info[p + k, p + k - 1] += off_diag
+            ref_info[p + k - 1, p + k] += off_diag
+    ref_info[:p, :p] = (X.T * ref_weight) @ X
+    ref_info[:p, p:] = X.T @ ref_cross
+    ref_info[p:, :p] = ref_info[:p, p:].T
+
+    got_info = _expected_information(X, theta)
+    assert_allclose(got_info, ref_info, rtol=1e-12, atol=1e-12)
+    # Explicitly verify beta-cutoff cross block (top-right and bottom-left)
+    assert_allclose(got_info[:p, p:], ref_info[:p, p:], rtol=1e-12, atol=1e-12)
+    assert_allclose(got_info[p:, :p], ref_info[p:, :p], rtol=1e-12, atol=1e-12)
+
+    # Verify multi-block cutoff streaming (block_k=1 and block_k=2) gives identical results
+    for block_elems in (n, 2 * n):
+        monkeypatch.setattr(fso, "_EXPECTED_INFO_BLOCK_ELEMENTS", block_elems)
+        assert_allclose(
+            _expected_information(X, theta), ref_info, rtol=1e-12, atol=1e-12
+        )
+    monkeypatch.undo()
+
+    # Full fit covariance and standard errors match inverse of reference information
+    y = np.digitize(eta + rng.logistic(size=n), cutoffs)
+    model = OrdinalLogisticRegression(information="expected", epsilon=1e-10).fit(X, y)
+    assert model.converged_
+    eta_hat = X @ model.coef_[0]
+    explicit_at_mle = np.zeros((p + n_cutoffs, p + n_cutoffs))
+    for k in range(n_classes):
+        k_arr = np.full(n, k)
+        prob_k = np.exp(_category_terms(eta_hat, model.cutoffs_, k_arr)[0])
+        scores_k = _scores(X, k_arr, model.beta)
+        explicit_at_mle += (scores_k.T * prob_k) @ scores_k
+    cov_ref = np.linalg.inv(explicit_at_mle)
+    assert_allclose(model.covariance_, cov_ref, rtol=1e-11, atol=1e-12)
+    assert_allclose(
+        model.standard_errors, np.sqrt(np.diag(cov_ref)), rtol=1e-11, atol=1e-12
+    )
+
+
+def test_multinomial_and_ordinal_large_nk_bounded_memory_and_parity():
+    """Chunked Multinomial predict_ci and Ordinal scoring/predict_proba stay bounded in memory."""
+    from scipy.stats import norm
+
+    rng = np.random.default_rng(2027)
+
+    # 1. Multinomial predict_ci with large N * K * K (triggers multi-chunk path)
+    n_mn, p_mn, k_mn = 4000, 4, 40
+    X_mn = rng.normal(size=(n_mn, p_mn))
+    beta_mn = rng.normal(scale=0.15, size=(p_mn, k_mn))
+    A = rng.normal(scale=0.03, size=(k_mn * p_mn, k_mn * p_mn))
+    cov_mn = A @ A.T
+    mn = MultinomialLogisticRegression(use_bias=False)
+    mn.is_fitted_ = True
+    mn.beta = beta_mn
+    mn.covariance_ = cov_mn
+    mn.classes_ = np.arange(k_mn)
+
+    # Previously (4000, 40, 40) float64 alone allocated 51.2 MiB (+ intermediates)
+    gc.collect()
+    tracemalloc.start()
+    ci_proba = mn.predict_ci(X_mn, method="proba")
+    _, peak_mn_proba = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert peak_mn_proba < 25 * 1024 * 1024, (
+        f"Multinomial predict_ci(proba) peak too high: {peak_mn_proba / 1e6:.1f} MB"
+    )
+
+    gc.collect()
+    tracemalloc.start()
+    ci_logit = mn.predict_ci(X_mn, method="logit")
+    _, peak_mn_logit = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert peak_mn_logit < 25 * 1024 * 1024, (
+        f"Multinomial predict_ci(logit) peak too high: {peak_mn_logit / 1e6:.1f} MB"
+    )
+
+    # Verify chunked parity on sampled rows across chunk boundaries
+    sample_idx = np.array([0, 1, 79, 80, 81, 1500, n_mn - 1])
+    X_sub = X_mn[sample_idx]
+    logits_sub = X_sub @ beta_mn
+    p_sub = mn.softmax_function(logits_sub)
+    z_crit = norm.ppf(1 - mn.significance / 2)
+    for k in (0, 1, k_mn // 2, k_mn - 1):
+        weights = -p_sub[:, k : k + 1] * p_sub
+        weights[:, k] += p_sub[:, k]
+        gradients = (weights[:, :, None] * X_sub[:, None, :]).reshape(len(X_sub), -1)
+        se_ref = _reference_quad_se(gradients, cov_mn)
+        ref_proba = np.column_stack(
+            (
+                np.clip(p_sub[:, k] - z_crit * se_ref, 0.0, 1.0),
+                np.clip(p_sub[:, k] + z_crit * se_ref, 0.0, 1.0),
+            )
+        )
+        assert_allclose(ci_proba[k][sample_idx], ref_proba, rtol=1e-12, atol=1e-13)
+
+        block = slice(k * p_mn, (k + 1) * p_mn)
+        se_logit_ref = _reference_quad_se(X_sub, cov_mn[block, block])
+        lo, hi = logits_sub.copy(), logits_sub.copy()
+        lo[:, k] -= z_crit * se_logit_ref
+        hi[:, k] += z_crit * se_logit_ref
+        ref_logit = np.column_stack(
+            (
+                mn.softmax_function(lo)[:, k],
+                mn.softmax_function(hi)[:, k],
+            )
+        )
+        assert_allclose(ci_logit[k][sample_idx], ref_logit, rtol=1e-12, atol=1e-13)
+
+    # 2. Ordinal _expected_information and predict_proba with large N * K
+    n_ord, p_ord, k_ord = 10000, 6, 100
+    X_ord = rng.normal(size=(n_ord, p_ord))
+    beta_ord = rng.normal(scale=0.3, size=p_ord)
+    cutoffs_ord = np.linspace(-3.0, 3.0, k_ord - 1)
+    theta_ord = np.concatenate([beta_ord, cutoffs_ord])
+
+    # Previously 5 * (99, 10000) float64 buffers allocated ~40+ MiB
+    gc.collect()
+    tracemalloc.start()
+    info_ord = _expected_information(X_ord, theta_ord)
+    _, peak_ord_info = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert peak_ord_info < 20 * 1024 * 1024, (
+        f"Ordinal _expected_information peak too high: {peak_ord_info / 1e6:.1f} MB"
+    )
+    assert info_ord.shape == (p_ord + k_ord - 1, p_ord + k_ord - 1)
+    assert_allclose(info_ord, info_ord.T, rtol=1e-12, atol=1e-12)
+
+    # Parity check on smaller slice across multiple cutoff blocks
+    ord_model = OrdinalLogisticRegression()
+    ord_model.beta = theta_ord
+    ord_model.coef_ = beta_ord.reshape(1, -1)
+    ord_model.cutoffs_ = cutoffs_ord
+    ord_model.classes_ = np.arange(k_ord)
+    ord_model.n_features_in_ = p_ord
+    ord_model.feature_names = None
+
+    # Previously u, F, Fm + proba allocated ~32 MiB; streaming allocates only ~8 MiB output + O(N)
+    gc.collect()
+    tracemalloc.start()
+    proba_ord = ord_model.predict_proba(X_ord)
+    _, peak_ord_proba = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert peak_ord_proba < 15 * 1024 * 1024, (
+        f"Ordinal predict_proba peak too high: {peak_ord_proba / 1e6:.1f} MB"
+    )
+    assert_allclose(proba_ord.sum(axis=1), 1.0, rtol=1e-12, atol=1e-12)
+    eta_sub = X_ord[:50] @ beta_ord
+    ref_proba_sub = np.column_stack(
+        [
+            np.exp(_category_terms(eta_sub, cutoffs_ord, np.full(50, k))[0])
+            for k in range(k_ord)
+        ]
+    )
+    assert_allclose(proba_ord[:50], ref_proba_sub, rtol=1e-12, atol=1e-12)
 
 
 def test_bradley_terry_predict_ci_and_divergence_extreme_scores():
