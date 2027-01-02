@@ -70,7 +70,7 @@ import pandas as pd
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
-from scipy.special import xlogy
+from scipy.special import expit, xlogy
 from scipy.stats import norm
 from sklearn.base import BaseEstimator
 from sklearn.exceptions import NotFittedError
@@ -172,12 +172,7 @@ class BradleyTerry(BaseEstimator):
     def logistic_function(z: np.ndarray) -> np.ndarray:
         """Numerically stable logistic function."""
         z = np.asarray(z, dtype=np.float64)
-        p = np.where(
-            z >= 0,
-            1 / (1 + np.exp(-np.abs(z))),
-            np.exp(-np.abs(z)) / (1 + np.exp(-np.abs(z))),
-        )
-        return np.asarray(np.clip(p, 1e-10, 1 - 1e-10))
+        return np.asarray(np.clip(expit(z), 1e-10, 1 - 1e-10))
 
     @staticmethod
     def compute_loss(
@@ -379,8 +374,11 @@ class BradleyTerry(BaseEstimator):
         self.loss_history, self.beta_history = [], []
         self.beta = np.zeros(D.shape[1])
 
+        p = self.logistic_function(D @ self.beta + off)
+        loss = self.compute_loss(y_arr, p, w) - 0.5 * self.l2 * float(
+            self.beta @ self.beta
+        )
         for iteration in range(self.max_iter):
-            p = self.logistic_function(D @ self.beta + off)
             score = D.T @ (w * (y_arr - p)) - self.l2 * self.beta
             information_matrix = self.compute_information_matrix(
                 D, p, y_arr, w, self.information
@@ -391,7 +389,6 @@ class BradleyTerry(BaseEstimator):
             self.information_matrix["iteration"].append(iteration)
             self.information_matrix["information"].append(information_matrix)
 
-            loss = self._penalized_loss(D, y_arr, w, off, self.beta)
             self.loss_history.append(loss)
             if self.verbose:
                 if iteration == 0:
@@ -402,16 +399,21 @@ class BradleyTerry(BaseEstimator):
                 )
 
             step = self.invert_matrix(self._augment(information_matrix, n_ab)) @ score
-            beta_new = self._damped_update(D, y_arr, w, off, step, loss)
+            beta_new, p_new, loss_new = self._damped_update_with_state(
+                D, y_arr, w, off, step, loss
+            )
 
             if np.linalg.norm(beta_new - self.beta) < self.epsilon:
                 if self.verbose:
                     print(f"Convergence reached after {iteration + 1} iterations.")
                 self.beta = beta_new
+                loss = loss_new
                 self.n_iter_ = iteration + 1
                 break
 
             self.beta = beta_new
+            p = p_new
+            loss = loss_new
             self.beta_history.append(self.beta.copy())
             self.n_iter_ = iteration + 1
             if iteration == self.max_iter - 1:
@@ -423,7 +425,7 @@ class BradleyTerry(BaseEstimator):
         self._fit_offset = off
         # Evaluate at the returned coefficients: loss_history and information_matrix
         # hold the values at the start of each iteration, before its update.
-        self.log_likelihood_ = self._penalized_loss(D, y_arr, w, off, self.beta)
+        self.log_likelihood_ = loss
         self.compute_statistics()
         self.fisher_information_ = self.fisher_information()
         self.is_fitted_ = True
@@ -484,6 +486,34 @@ class BradleyTerry(BaseEstimator):
         p = self.logistic_function(D @ beta + offset)
         return self.compute_loss(y, p, w) - 0.5 * self.l2 * float(beta @ beta)
 
+    def _damped_update_with_state(
+        self,
+        D: np.ndarray,
+        y: np.ndarray,
+        w: np.ndarray,
+        offset: np.ndarray,
+        step: np.ndarray,
+        loss: float,
+    ) -> Tuple[np.ndarray, np.ndarray, float]:
+        """Take the Fisher scoring step, halving it while the likelihood decreases."""
+        assert self.beta is not None
+        beta_new = self.beta + step
+        target = loss - 1e-12 * abs(loss)
+        p_new = self.logistic_function(D @ beta_new + offset)
+        loss_new = self.compute_loss(y, p_new, w) - 0.5 * self.l2 * float(
+            beta_new @ beta_new
+        )
+        for _ in range(self.max_halvings):
+            if loss_new >= target:
+                break
+            step = step / 2
+            beta_new = self.beta + step
+            p_new = self.logistic_function(D @ beta_new + offset)
+            loss_new = self.compute_loss(y, p_new, w) - 0.5 * self.l2 * float(
+                beta_new @ beta_new
+            )
+        return np.asarray(beta_new), p_new, loss_new
+
     def _damped_update(
         self,
         D: np.ndarray,
@@ -499,15 +529,8 @@ class BradleyTerry(BaseEstimator):
         (e.g. a large offset). Halve the step until the penalised log-likelihood
         does not decrease, at most `max_halvings` times.
         """
-        assert self.beta is not None
-        beta_new = self.beta + step
-        target = loss - 1e-12 * abs(loss)
-        for _ in range(self.max_halvings):
-            if self._penalized_loss(D, y, w, offset, beta_new) >= target:
-                break
-            step = step / 2
-            beta_new = self.beta + step
-        return np.asarray(beta_new)
+        beta_new, _, _ = self._damped_update_with_state(D, y, w, offset, step, loss)
+        return beta_new
 
     @staticmethod
     def _warn_if_separated(p: np.ndarray, iteration: int) -> None:
@@ -595,7 +618,7 @@ class BradleyTerry(BaseEstimator):
             gamma = self.beta[:m]
             cov_g = self.covariance_[:m, :m]
             lam = Z @ gamma
-            lam_se = np.sqrt(np.clip(np.einsum("ij,jk,ik->i", Z, cov_g, Z), 0.0, None))
+            lam_se = np.sqrt(np.clip(np.einsum("ij,ij->i", Z @ cov_g, Z), 0.0, None))
             self.abilities_ = pd.Series(lam, index=self.items_, name="ability")
             self.abilities_se_ = pd.Series(lam_se, index=self.items_, name="se")
         self.coef_ = pd.Series(
@@ -681,22 +704,22 @@ class BradleyTerry(BaseEstimator):
         method="proba" uses the delta method directly on the probability.
         """
         D, eta = self._linear_predictor(X, offset)
+        if method not in ("logit", "proba"):
+            raise ValueError(f"Unknown method: {method}. Use 'logit' or 'proba'.")
         assert self.covariance_ is not None
-        proba = self.logistic_function(eta)
         z_crit = norm.ppf(1 - self.significance / 2)
         # The reported covariance is expressed for the reported parameters; contrasts
         # D are invariant to the identification shift, so this is the right form.
-        var_eta = np.einsum("ij,jk,ik->i", D, self.covariance_, D)
+        var_eta = np.einsum("ij,ij->i", D @ self.covariance_, D)
         std_errors = np.sqrt(np.clip(var_eta, 0.0, None))
         if method == "logit":
             lower = self.logistic_function(eta - z_crit * std_errors)
             upper = self.logistic_function(eta + z_crit * std_errors)
-        elif method == "proba":
+        else:
+            proba = self.logistic_function(eta)
             se_p = proba * (1 - proba) * std_errors
             lower = np.clip(proba - z_crit * se_p, 0, 1)
             upper = np.clip(proba + z_crit * se_p, 0, 1)
-        else:
-            raise ValueError(f"Unknown method: {method}. Use 'logit' or 'proba'.")
         return np.vstack((lower, upper)).T
 
     def fisher_information(

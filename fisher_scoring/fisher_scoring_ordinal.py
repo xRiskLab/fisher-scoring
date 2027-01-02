@@ -30,7 +30,7 @@ Ordinal Logistic Regression. Biometrics, 46(4), 1990.
 from __future__ import annotations
 
 import warnings
-from typing import Any, Dict, List, NamedTuple, Tuple, Union
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -63,6 +63,30 @@ class ParallelSlopesTest(NamedTuple):
     slopes: pd.DataFrame
 
 
+def _score_terms(
+    eta: np.ndarray, cutoffs: np.ndarray, k: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Derivatives of log p_k with respect to eta, upper cutoff, and lower cutoff."""
+    bounds = np.concatenate(([-np.inf], cutoffs, [np.inf]))
+    diff = bounds[:-1] - bounds[1:]
+    exp_diff = np.exp(diff)
+    gaps = -np.expm1(diff)
+    upper = bounds[k + 1] - eta
+    lower = bounds[k] - eta
+    fu = expit(upper)
+    fmu = expit(-upper)
+    fl = expit(lower)
+    fml = expit(-lower)
+    # Equal expressions; each keeps tiny values that the other rounds to 0, which
+    # would make a separated outcome look like a converged fit
+    d_eta = np.where(upper > 0, fl - fmu, fu - fml)
+    e_k = exp_diff[k]
+    g_k = gaps[k]
+    d_upper = (fmu + e_k * fu) / g_k
+    d_lower = -(fl + e_k * fml) / g_k
+    return d_eta, d_upper, d_lower
+
+
 def _category_terms(
     eta: np.ndarray, cutoffs: np.ndarray, k: np.ndarray
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -75,18 +99,23 @@ def _category_terms(
     derivative for a cutoff that does not exist (first or last category) is 0.
     """
     bounds = np.concatenate(([-np.inf], cutoffs, [np.inf]))
+    diff = bounds[:-1] - bounds[1:]
+    exp_diff = np.exp(diff)
+    gaps = -np.expm1(diff)
+    log_gaps = np.log(gaps)
     upper = bounds[k + 1] - eta
     lower = bounds[k] - eta
     # expit(u) - expit(l) = expit(u) * expit(-l) * (1 - exp(l - u))
-    gap = -np.expm1(bounds[k] - bounds[k + 1])
-    log_p = -np.logaddexp(0, -upper) - np.logaddexp(0, lower) + np.log(gap)
-    # Equal expressions; each keeps tiny values that the other rounds to 0, which
-    # would make a separated outcome look like a converged fit
-    d_eta = np.where(
-        upper > 0, expit(lower) - expit(-upper), expit(upper) - expit(-lower)
-    )
-    d_upper = np.exp(np.logaddexp(0, lower) - np.logaddexp(0, upper)) / gap
-    d_lower = -np.exp(np.logaddexp(0, -upper) - np.logaddexp(0, -lower)) / gap
+    log_p = -np.logaddexp(0, -upper) - np.logaddexp(0, lower) + log_gaps[k]
+    fu = expit(upper)
+    fmu = expit(-upper)
+    fl = expit(lower)
+    fml = expit(-lower)
+    d_eta = np.where(upper > 0, fl - fmu, fu - fml)
+    e_k = exp_diff[k]
+    g_k = gaps[k]
+    d_upper = (fmu + e_k * fu) / g_k
+    d_lower = -(fl + e_k * fml) / g_k
     return log_p, d_eta, d_upper, d_lower
 
 
@@ -96,15 +125,28 @@ def _log_likelihood(X: np.ndarray, y_idx: np.ndarray, theta: np.ndarray) -> floa
     if not np.all(np.isfinite(theta)) or np.any(np.diff(cutoffs) <= 0):
         return -np.inf
     eta = X @ theta[: X.shape[1]]
-    return float(_category_terms(eta, cutoffs, y_idx)[0].sum())
+    bounds = np.concatenate(([-np.inf], cutoffs, [np.inf]))
+    upper = bounds[y_idx + 1] - eta
+    lower = bounds[y_idx] - eta
+    log_gaps = np.log(-np.expm1(bounds[:-1] - bounds[1:]))
+    return float(
+        np.sum(-np.logaddexp(0, -upper) - np.logaddexp(0, lower) + log_gaps[y_idx])
+    )
 
 
-def _scores(X: np.ndarray, y_idx: np.ndarray, theta: np.ndarray) -> np.ndarray:
+def _scores(
+    X: np.ndarray,
+    y_idx: np.ndarray,
+    theta: np.ndarray,
+    eta: Optional[np.ndarray] = None,
+) -> np.ndarray:
     """Score of each observation, shape (n, p + K - 1)."""
     n, p = X.shape
     cutoffs = theta[p:]
     n_cutoffs = len(cutoffs)
-    _, d_eta, d_upper, d_lower = _category_terms(X @ theta[:p], cutoffs, y_idx)
+    if eta is None:
+        eta = X @ theta[:p]
+    d_eta, d_upper, d_lower = _score_terms(eta, cutoffs, y_idx)
     scores = np.zeros((n, p + n_cutoffs))
     scores[:, :p] = X * d_eta[:, None]
     has_upper = np.flatnonzero(y_idx < n_cutoffs)
@@ -114,31 +156,126 @@ def _scores(X: np.ndarray, y_idx: np.ndarray, theta: np.ndarray) -> np.ndarray:
     return scores
 
 
-def _expected_information(X: np.ndarray, theta: np.ndarray) -> np.ndarray:
+def _score_sum(
+    X: np.ndarray, y_idx: np.ndarray, cutoffs: np.ndarray, eta: np.ndarray
+) -> np.ndarray:
+    """Total score vector of length p + K - 1 without materializing per-row scores."""
+    p = X.shape[1]
+    n_cutoffs = len(cutoffs)
+    d_eta, d_upper, d_lower = _score_terms(eta, cutoffs, y_idx)
+    total = np.empty(p + n_cutoffs, dtype=np.float64)
+    total[:p] = X.T @ d_eta
+    has_upper = y_idx < n_cutoffs
+    has_lower = y_idx > 0
+    cutoff_score = np.bincount(
+        y_idx[has_upper], weights=d_upper[has_upper], minlength=n_cutoffs
+    )
+    cutoff_score += np.bincount(
+        y_idx[has_lower] - 1, weights=d_lower[has_lower], minlength=n_cutoffs
+    )
+    total[p:] = cutoff_score
+    return total
+
+
+_EXPECTED_INFO_BLOCK_ELEMENTS = 131_072
+
+
+def _expected_information(
+    X: np.ndarray, theta: np.ndarray, eta: Optional[np.ndarray] = None
+) -> np.ndarray:
     """Expected information: sum over i and k of p_ik * s_ik s_ik'."""
     n, p = X.shape
     cutoffs = theta[p:]
     n_cutoffs = len(cutoffs)
-    eta = X @ theta[:p]
-    weight = np.zeros(n)
-    cross = np.zeros((n, n_cutoffs))
-    info = np.zeros((p + n_cutoffs, p + n_cutoffs))
-    for k in range(n_cutoffs + 1):
-        log_p, d_eta, d_upper, d_lower = _category_terms(eta, cutoffs, np.full(n, k))
-        prob = np.exp(log_p)
-        weight += prob * d_eta**2
-        if k < n_cutoffs:
-            cross[:, k] += prob * d_eta * d_upper
-            info[p + k, p + k] += np.sum(prob * d_upper**2)
-        if k > 0:
-            cross[:, k - 1] += prob * d_eta * d_lower
-            info[p + k - 1, p + k - 1] += np.sum(prob * d_lower**2)
-        if 0 < k < n_cutoffs:
-            off_diagonal = np.sum(prob * d_upper * d_lower)
-            info[p + k, p + k - 1] += off_diagonal
-            info[p + k - 1, p + k] += off_diagonal
+    if eta is None:
+        eta = X @ theta[:p]
+
+    weight = np.zeros(n, dtype=np.float64)
+    info = np.zeros((p + n_cutoffs, p + n_cutoffs), dtype=np.float64)
+
+    # Stream cutoffs in bounded blocks so peak working memory stays bounded
+    # (~1 MiB per temporary array) even when both N and K are large.
+    # For each cutoff j (0 .. K - 2), only categories j (upper) and j + 1 (lower)
+    # depend on c_j. Summing their beta-cutoff cross terms cancels f_j * (F_j - 1):
+    #   p_j * d_eta_j * d_upper_j + p_{j+1} * d_eta_{j+1} * d_lower_{j+1}
+    #   = f_j * (F_j + F_{j-1} - 1) - f_j * (F_{j+1} + F_j - 1)
+    #   = -f_j * (F_{j+1} - F_{j-1}) = -f_j * (p_j + p_{j+1})
+    # (with F_{-1} = 0, F_{K-1} = 1), avoiding catastrophic cancellation.
+    block_k = max(1, min(n_cutoffs, _EXPECTED_INFO_BLOCK_ELEMENTS // max(1, n)))
+
+    empty = np.empty(0, dtype=np.float64)
+    f_cum_prev = empty
+    fm_prev = empty
+    pdf_prev = empty
+    prob_prev = empty
+
+    for b_start in range(0, n_cutoffs, block_k):
+        b_end = min(b_start + block_k, n_cutoffs)
+        b_len = b_end - b_start
+        u_blk = cutoffs[b_start:b_end, None] - eta[None, :]
+        F_blk = expit(u_blk)
+        Fm_blk = expit(-u_blk)
+        f_blk = F_blk * Fm_blk
+
+        # Row-contiguous cross_T holds finalized beta-cutoff cross rows for DGEMM
+        n_cross_rows = b_len if b_end == n_cutoffs else b_len - 1
+        cross_T: Optional[np.ndarray] = (
+            np.empty((n_cross_rows, n), dtype=np.float64) if n_cross_rows > 0 else None
+        )
+
+        for j in range(b_len):
+            k = b_start + j
+            fk_cum = F_blk[j]
+            fmk = Fm_blk[j]
+            pdf_k = f_blk[j]
+
+            if k == 0:
+                # Category k = 0: p_0 = F_0, d_eta = -Fm_0, d_upper = Fm_0
+                weight += pdf_k * fmk
+                info[p, p] += float(np.sum(pdf_k * fmk))
+                prob = fk_cum
+            else:
+                # Interior categories k = 1 .. n_cutoffs - 1
+                diff = float(cutoffs[k - 1] - cutoffs[k])
+                e_k = float(np.exp(diff))
+                g_k = float(-np.expm1(diff))
+                prob = fk_cum * fm_prev * g_k
+                d_eta = np.where(u_blk[j] > 0, f_cum_prev - fmk, fk_cum - fm_prev)
+                d_upper = (fmk + e_k * fk_cum) / g_k
+                d_lower = -(f_cum_prev + e_k * fm_prev) / g_k
+
+                weight += prob * d_eta * d_eta
+                # Combined beta-cutoff cross term for cutoff k - 1: -f_{k-1} * (p_{k-1} + p_k)
+                cross_prev = -pdf_prev * (prob_prev + prob)
+                if j == 0:
+                    info[:p, p + k - 1] = X.T @ cross_prev
+                else:
+                    assert cross_T is not None
+                    cross_T[j - 1] = cross_prev
+
+                info[p + k, p + k] += float(np.sum(pdf_k * d_upper))
+                info[p + k - 1, p + k - 1] += float(np.sum(-pdf_prev * d_lower))
+                off_diagonal = float(np.sum(pdf_k * d_lower))
+                info[p + k, p + k - 1] += off_diagonal
+                info[p + k - 1, p + k] += off_diagonal
+
+            f_cum_prev = fk_cum
+            fm_prev = fmk
+            pdf_prev = pdf_k
+            prob_prev = prob
+
+        if b_end == n_cutoffs:
+            # Category k = n_cutoffs: p_K = Fm_{last}, d_eta = F_{last}, d_lower = -F_{last}
+            last = n_cutoffs - 1
+            weight += pdf_prev * f_cum_prev
+            info[p + last, p + last] += float(np.sum(pdf_prev * f_cum_prev))
+            assert cross_T is not None
+            cross_T[b_len - 1] = -pdf_prev * (prob_prev + fm_prev)
+            info[:p, p + b_start : p + b_end] = (cross_T @ X).T
+        elif cross_T is not None:
+            info[:p, p + b_start : p + b_end - 1] = (cross_T @ X).T
+
     info[:p, :p] = (X.T * weight) @ X
-    info[:p, p:] = X.T @ cross
     info[p:, :p] = info[:p, p:].T
     return info
 
@@ -181,13 +318,27 @@ def _fit_scoring(
     converged = False
 
     # One extra pass only checks convergence of the last update.
+    p = X.shape[1]
     for iteration in range(max_iter + 1):
-        score = _scores(X, y_idx, theta).sum(axis=0)
+        eta = X @ theta[:p]
+        cached_scores: Optional[np.ndarray] = None
+        if information == "empirical":
+            cached_scores = _scores(X, y_idx, theta, eta=eta)
+            score = cached_scores.sum(axis=0)
+        else:
+            score = _score_sum(X, y_idx, theta[p:], eta)
+        expected_info: Optional[np.ndarray] = None
         accepted = False
         # The empirical matrix can give poor steps; expected scoring is the fallback.
         for kind in dict.fromkeys((information, "expected")):
             try:
-                info = _information(X, y_idx, theta, kind)
+                if kind == "expected":
+                    if expected_info is None:
+                        expected_info = _expected_information(X, theta, eta=eta)
+                    info = expected_info
+                else:
+                    assert cached_scores is not None
+                    info = np.asarray(cached_scores.T @ cached_scores)
                 step = _inverse(info) @ score
             except np.linalg.LinAlgError:
                 continue
@@ -200,7 +351,9 @@ def _fit_scoring(
                 # In small samples full empirical steps can overshoot back and forth
                 # around the solution, so cap them at the length that is best under
                 # the expected curvature
-                curvature = step @ _expected_information(X, theta) @ step
+                if expected_info is None:
+                    expected_info = _expected_information(X, theta, eta=eta)
+                curvature = step @ expected_info @ step
                 if curvature > 0:
                     step = step * min(1.0, float(score @ step) / curvature)
             slack = 1e-13 * (1 + abs(value))
@@ -418,11 +571,19 @@ class OrdinalLogisticRegression(ClassifierMixin, BaseEstimator):
                 "X has a different number of features than the training data."
             )
         eta = design @ self.coef_[0]
-        columns = [
-            np.exp(_category_terms(eta, self.cutoffs_, np.full(len(eta), k))[0])
-            for k in range(len(self.classes_))
-        ]
-        return np.column_stack(columns)
+        n_cutoffs = len(self.cutoffs_)
+        proba = np.empty((len(eta), n_cutoffs + 1), dtype=np.float64)
+        # Stream cutoff by cutoff so temporary memory stays O(N) instead of O(K * N)
+        u_prev = self.cutoffs_[0] - eta
+        proba[:, 0] = expit(u_prev)
+        fm_prev = expit(-u_prev)
+        for k in range(1, n_cutoffs):
+            u_k = self.cutoffs_[k] - eta
+            gap = float(-np.expm1(self.cutoffs_[k - 1] - self.cutoffs_[k]))
+            proba[:, k] = expit(u_k) * fm_prev * gap
+            fm_prev = expit(-u_k)
+        proba[:, n_cutoffs] = fm_prev
+        return proba
 
     def predict(self, X: MatrixLike) -> np.ndarray:
         """Predict the most likely category."""

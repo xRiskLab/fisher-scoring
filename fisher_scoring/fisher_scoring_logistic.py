@@ -46,7 +46,7 @@ import pandas as pd
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
-from scipy.special import xlogy
+from scipy.special import expit, xlogy
 from scipy.stats import norm
 from sklearn.base import BaseEstimator, ClassifierMixin
 from sklearn.exceptions import NotFittedError
@@ -109,8 +109,7 @@ class LogisticRegression(ClassifierMixin, BaseEstimator):
         in exp() for large positive or negative z values.
         """
         z = np.asarray(z, dtype=np.float64)
-        p = np.where(z >= 0, 1 / (1 + np.exp(-z)), np.exp(z) / (1 + np.exp(z)))
-        return np.asarray(np.clip(p, 1e-10, 1 - 1e-10))
+        return np.asarray(np.clip(expit(z), 1e-10, 1 - 1e-10))
 
     @staticmethod
     def compute_loss(y: np.ndarray, p: np.ndarray) -> float:
@@ -185,8 +184,9 @@ class LogisticRegression(ClassifierMixin, BaseEstimator):
         self.is_fitted_ = False
         self.feature_names = X.columns.tolist() if isinstance(X, pd.DataFrame) else None
 
-        X = np.array(X)
-        y = np.array(y).reshape(-1)
+        X = np.asarray(X, dtype=np.float64)
+        y_raw = np.asarray(y).reshape(-1)
+        y = np.asarray(y_raw, dtype=np.float64)
         off = self._check_offset(offset, X.shape[0])
         self._has_offset = offset is not None
 
@@ -195,7 +195,7 @@ class LogisticRegression(ClassifierMixin, BaseEstimator):
         self.loss_history = []
         self.beta_history = []
 
-        self.classes_ = np.unique(y)
+        self.classes_ = np.unique(y_raw)
 
         # Initialize bias term if use_bias is True
         if self.use_bias:
@@ -206,8 +206,8 @@ class LogisticRegression(ClassifierMixin, BaseEstimator):
 
         for iteration in range(self.max_iter):
             p = self.logistic_function(X @ self.beta + off)
-            score_vector = (y - p)[:, np.newaxis] * X
-            score = np.sum(score_vector, axis=0)
+            residuals = y - p
+            score = X.T @ residuals
 
             if self.information == "expected":
                 # Expected Fisher Information matrix
@@ -215,15 +215,7 @@ class LogisticRegression(ClassifierMixin, BaseEstimator):
                 information_matrix = (X.T * W_diag) @ X
             elif self.information == "empirical":
                 # Empirical Fisher Information matrix
-                score_vector = (y - p).reshape(X.shape[0], 1, 1)
-                X_vector = X.reshape(X.shape[0], 1, -1)
-                information_matrix = np.sum(
-                    X_vector.transpose(0, 2, 1)
-                    @ score_vector
-                    @ score_vector.transpose(0, 2, 1)
-                    @ X_vector,
-                    axis=0,
-                )
+                information_matrix = (X.T * (residuals * residuals)) @ X
             else:
                 raise ValueError(
                     f"Unknown Fisher Information type: {self.information}. Use 'expected' or 'empirical'."
@@ -253,7 +245,6 @@ class LogisticRegression(ClassifierMixin, BaseEstimator):
             self.loss_history.append(loss)
 
             if self.verbose:
-                loss = self.compute_loss(y, p) / X.shape[0]
                 if iteration == 0:
                     print("Starting Fisher Scoring Iterations...")
                 print(f"Iteration: {iteration + 1}, Log Loss: {log_loss:.4f}")
@@ -361,26 +352,26 @@ class LogisticRegression(ClassifierMixin, BaseEstimator):
             X = np.hstack([np.ones((X.shape[0], 1)), X])
 
         logit = X @ self.beta + self._prediction_offset(offset, X.shape[0])
-        proba = self.logistic_function(logit)
+        if method not in ("logit", "proba"):
+            raise ValueError(f"Unknown method: {method}. Use 'logit' or 'proba'.")
+
         info = self.information_matrix["information"][-1]
         assert isinstance(info, np.ndarray)
         cov_matrix = self.invert_matrix(info)
         z_crit = norm.ppf(1 - self.significance / 2)  # Critical value for CI
 
+        var_logit = np.einsum("ij,ij->i", X @ cov_matrix, X)
+        std_errors = np.sqrt(np.maximum(var_logit, 0.0))
+
         if method == "logit":
             # Gradient for linear logit confidence intervals
-            std_errors = np.array(
-                [np.sqrt(np.dot(np.dot(g, cov_matrix), g)) for g in X]
-            )
             lower_proba = self.logistic_function(logit - z_crit * std_errors)
             upper_proba = self.logistic_function(logit + z_crit * std_errors)
-        elif method == "proba":  # Probability confidence intervals
-            gradients = (proba * (1 - proba))[:, None] * X  # Element-wise gradient
-            std_errors = np.sqrt(np.sum(gradients @ cov_matrix * gradients, axis=1))
-            lower_proba = np.clip(proba - z_crit * std_errors, 0, 1)
-            upper_proba = np.clip(proba + z_crit * std_errors, 0, 1)
-        else:
-            raise ValueError(f"Unknown method: {method}. Use 'logit' or 'proba'.")
+        else:  # Probability confidence intervals
+            proba = self.logistic_function(logit)
+            proba_se = proba * (1 - proba) * std_errors
+            lower_proba = np.clip(proba - z_crit * proba_se, 0, 1)
+            upper_proba = np.clip(proba + z_crit * proba_se, 0, 1)
 
         return np.vstack((lower_proba, upper_proba)).T
 
